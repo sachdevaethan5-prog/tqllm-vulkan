@@ -1123,6 +1123,8 @@ private:
     bool cpu_miss_ = miss_uploads_ >= 0;
     std::vector<cpu::ExpertBank> banks_cpu_;
     Buffer mix_host_, cpu_blk_;
+    static constexpr uint32_t kAttnSplits = 8;
+    Buffer attn_part_;  // attention_gqa SPLIT partial results for a verify step
     std::unique_ptr<cpu::SpinPool> pool_;
     std::vector<cpu::Xq> cpu_xq_, cpu_hq_;
     std::vector<float> cpu_gu_, cpu_y_;
@@ -2116,7 +2118,22 @@ private:
         const bool gqa = hd_ == 256 && heads_ / kv_heads_ <= 8;
         const std::string kernel = gqa ? "attention_gqa" : "attention_prefill";
         const uint32_t gx = uint32_t(gqa ? kv_heads_ : heads_);
-        if (L.qsa) {
+        if (gqa && B <= kBatch) {
+            // a verify step makes only kv_heads x B workgroups: split each token's entries over kAttnSplits of them and
+            // merge (attention_merge.comp BATCH)
+            const size_t pb = size_t(kBatch) * heads_ * kAttnSplits * (2 + hd_) * 4;
+            if (!attn_part_.buffer) attn_part_ = dev_.device_buffer(pb);
+            if (L.qsa) {
+                struct { uint32_t heads, kv_heads, hd, q_stride; float scale; uint32_t width, ratio, need_cap; } qp{
+                    push.heads, push.kv_heads, push.hd, push.q_stride, push.scale, qwidth_, qratio_, qneed_};
+                g.dispatch(dev_.pipeline("attention_gqa_qsa_split"), {qg_, L.kc, L.vc, ao_, step_in_, isel_, attn_part_}, &qp, sizeof(qp), gx, B, kAttnSplits);
+            } else {
+                g.dispatch(dev_.pipeline("attention_gqa_split"), {qg_, L.kc, L.vc, ao_, step_in_, attn_part_}, &push, sizeof(push), gx, B, kAttnSplits);
+            }
+            g.barrier();
+            const uint32_t mp[4] = {uint32_t(heads_), uint32_t(hd_), uint32_t(2 * hd_), kAttnSplits};
+            g.dispatch(dev_.pipeline("attention_merge_b"), {qg_, attn_part_, ao_, step_in_}, mp, sizeof(mp), uint32_t(heads_) * B);
+        } else if (L.qsa) {
             struct { uint32_t heads, kv_heads, hd, q_stride; float scale; uint32_t width, ratio, need_cap; } qp{
                 push.heads, push.kv_heads, push.hd, push.q_stride, push.scale, qwidth_, qratio_, qneed_};
             g.dispatch(dev_.pipeline(kernel + "_qsa"), {qg_, L.kc, L.vc, ao_, step_in_, isel_}, &qp, sizeof(qp), gx, B);

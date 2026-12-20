@@ -8,7 +8,10 @@ layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer P { float part[]; };
 layout(std430, binding = 2) writeonly buffer O { float o[]; };
 layout(std430, binding = 3) readonly buffer Step { uint token; uint pos; } s;
-#ifdef QSA
+#ifdef BATCH
+// attention_gqa.comp SPLIT: workgroup h = token * heads + head, all `chunks` splits (an empty one has l = 0, m = -inf)
+layout(push_constant) uniform Push { uint heads, hd, q_stride, chunks; } p;
+#elif defined(QSA)
 layout(push_constant) uniform Push { uint heads, hd, q_stride, chunks, width; } p;  // chunks of min(pos + 1, width) entries
 #define ENTRIES min(s.pos + 1u, p.width)
 #else
@@ -19,12 +22,17 @@ const uint CHUNK = 128u;
 void main() {
     const uint h = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
     if (t >= p.hd) return;
+#ifdef BATCH
+    const uint used = p.chunks;
+#else
     const uint used = (ENTRIES - 1u) / CHUNK + 1u;
+#endif
     float M = -1.0 / 0.0;
     for (uint c = 0u; c < used; ++c) M = max(M, part[(h * p.chunks + c) * (2u + p.hd)]);
     float l = 0.0, acc = 0.0;
     for (uint c = 0u; c < used; ++c) {
         const uint b = (h * p.chunks + c) * (2u + p.hd);
+        if (part[b + 1u] == 0.0) continue;  // an empty split (m = -inf)
         const float w = exp(part[b] - M);
         l = fma(w, part[b + 1u], l);
         acc = fma(w, part[b + 2u + t], acc);

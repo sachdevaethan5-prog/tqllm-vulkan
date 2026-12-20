@@ -24,6 +24,15 @@ layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride; float s
 #define LAST(qp) (qp)
 #define POSITION(i) (i)
 #endif
+#ifdef SPLIT
+// split over gl_NumWorkGroups.z workgroups a (KV head, token), each taking an equal share of the token's entries:
+// part[((tk * heads + h) * splits + z) * (2 + HD)] = max, sum, unnormalized output (attention_merge.comp BATCH adds them)
+#ifdef QSA
+layout(std430, binding = 6) writeonly buffer Part { float part[]; };
+#else
+layout(std430, binding = 5) writeonly buffer Part { float part[]; };
+#endif
+#endif
 const uint TILE = 256u, HD = 256u, GMAX = 8u, SGMAX = 64u;
 shared vec4 qs[GMAX * HD / 4u];
 shared float ps[GMAX * TILE];
@@ -45,8 +54,14 @@ void main() {
     vec4 acc[GMAX];
     for (uint g = 0u; g < GMAX; ++g) { m[g] = -1.0 / 0.0; l[g] = 0.0; acc[g] = vec4(0.0); }
     barrier();
-    for (uint first = 0u; first <= last; first += TILE) {
-        const uint count = min(TILE, last + 1u - first);
+#ifdef SPLIT
+    const uint share = (last + gl_NumWorkGroups.z) / gl_NumWorkGroups.z;
+    const uint lo = gl_WorkGroupID.z * share, hi = min(last + 1u, lo + share);
+#else
+    const uint lo = 0u, hi = last + 1u;
+#endif
+    for (uint first = lo; first < hi; first += TILE) {
+        const uint count = min(TILE, hi - first);
         // scores of position first + t
         float sc[GMAX];
         for (uint g = 0u; g < GMAX; ++g) sc[g] = 0.0;
@@ -119,8 +134,22 @@ void main() {
         }
         barrier();
     }
+#ifdef SPLIT
+    const uint splits = gl_NumWorkGroups.z, z = gl_WorkGroupID.z;
+    if (t < G) {
+        const uint b = ((tk * p.heads + kvh * G + t) * splits + z) * (2u + HD);
+        part[b] = m[0];
+        for (uint g = 1u; g < GMAX; ++g) if (g == t) part[b] = m[g];
+        part[b + 1u] = ls[t];
+    }
+    for (uint i = t; i < G * HD; i += 256u) {
+        const uint g = i / HD, d = i % HD, h = kvh * G + g;
+        part[((tk * p.heads + h) * splits + z) * (2u + HD) + 2u + d] = acc_s[i / 4u][i % 4u];
+    }
+#else
     for (uint i = t; i < G * HD; i += 256u) {
         const uint g = i / HD, d = i % HD, h = kvh * G + g;
         o[(tk * p.heads + h) * HD + d] = acc_s[i / 4u][i % 4u] / ls[g] * sigmoid(q[tk * p.heads * p.q_stride + h * p.q_stride + HD + d]);
     }
+#endif
 }
