@@ -18,7 +18,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_VK_INT_DOT", Kind::User, "1", "0: Vulkan never uses packed int8 dot products (the batch-8 matmuls then stay in FP32 with FP32 activations)", ""},
     {"TQLLM_VK_EXPERT_SLOTS", Kind::User, "-", "N: Vulkan qwen4exp keeps at most N routed experts per layer on the card (default: what the card has left)", ""},
     {"TQLLM_VK_MARGIN_MB", Kind::User, "640", "MiB (64-4096): Vulkan Qwen3 MoE device memory to leave free when sizing the hot expert cache", ""},
-    {"TQLLM_VK_MISS_UPLOADS", Kind::User, "2", "N: Vulkan qwen4exp decode uploads at most N missed experts a layer per step and runs the rest on the CPU (-1: every miss uploaded, none on the CPU)", ""},
+    {"TQLLM_VK_MISS_UPLOADS", Kind::User, "3", "N: Vulkan qwen4exp decode uploads at most N missed experts a layer per step and runs the rest on the CPU (-1: every miss uploaded, none on the CPU)", ""},
     {"TQLLM_VK_PROMPT_CACHE_MB", Kind::User, "4096", "MiB: host memory Vulkan qwen4exp keeps prompt prefixes in (their state and attention rows), least recently used dropped first; 0 keeps only the live one", ""},
     {"TQLLM_VK_THREADS", Kind::User, "auto", "N (1-64): Vulkan Qwen3 MoE host expert threads, and qwen4exp's CPU expert threads (default: half the logical CPUs for Qwen3 and a third for qwen4exp, clamped to 1-6)", ""},
     {"TQLLM_DEBUG", Kind::Debug, "off", "comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below", ""},
