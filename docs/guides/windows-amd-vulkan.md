@@ -1,62 +1,126 @@
 # Qwen4-35B-A3B on Windows with an 8 GB AMD card (Vulkan)
 
-This fork of [tqLLM](https://github.com/turbo-tan/tqllm) (David Y. Tan, Apache-2.0) runs Qwen4-35B-A3B on a Windows PC
-whose GPU holds only a quarter of the model: an AMD Radeon RX 6600 (8 GB, PCIe x8), a Ryzen 5 5600X3D and 48 GB of RAM.
-Everything here builds on tqLLM's Vulkan backend, its Qwen4 engine, its expert cache and its DFlash2 drafter. The
-changes below are what it took to make that backend fast on this class of machine.
+This fork of [tqLLM](https://github.com/turbo-tan/tqllm) (David Y. Tan, Apache-2.0) runs Qwen4-35B-A3B, a 35 billion
+parameter mixture-of-experts model, as a fast local coding agent on an ordinary gaming PC. Everything here builds on
+tqLLM's Vulkan backend, its Qwen4 engine, its expert cache and its DFlash2 drafter. This page explains what the fork
+changed, why, and what each change buys on this class of hardware.
 
-## What this fork adds
+## The machine and the problem
 
-Build and platform
+| Part | What it is | Why it matters |
+| --- | --- | --- |
+| GPU | AMD Radeon RX 6600, 8 GB, RDNA2 | holds about a quarter of the model; no CUDA, so Vulkan only |
+| GPU link | PCIe x8, about 8 GB/s measured | every expert not on the card has to cross this link |
+| CPU | AMD Ryzen 5 5600X3D, 6 cores / 12 threads, AVX2 | can compute experts itself, but also runs the desktop |
+| RAM | 48 GB | holds the whole 18 GB model, so experts come from RAM, not disk |
+| OS | Windows 11 | upstream tqLLM had no native Windows build for this engine |
 
-- Windows build with clang-cl + MSVC + Ninja and AVX2 CPU kernels, and a GitHub Actions workflow
+The model file (UD-IQ4_XS) is about 18 GB. Each of its 40 layers has 256 experts and each token uses 8 of them. On an
+8 GB card only about 60 experts a layer fit next to the rest of the model and a 24K-token context, so most tokens need
+experts that are not on the card. Copying them over an 8 GB/s link is what made the first Windows build slow: about
+7 to 11 tokens a second when writing and about 50 tokens a second when reading a prompt.
+
+## What the fork changed, and the benefit on this hardware
+
+### 1. A native Windows build
+
+- Builds with clang-cl + MSVC + Ninja, with AVX2 CPU kernels, and a GitHub Actions workflow
   (`.github/workflows/windows-vulkan.yml`) that installs the LunarG Vulkan SDK and publishes `tqserve.exe` and
-  `tqvk-run.exe` as an artifact.
-- Windows CPU feature detection and worker wakeups for the CPU expert kernels.
+  `tqvk-run.exe`.
+- Windows CPU feature detection, and CPU workers woken directly when work arrives instead of on a timer.
 
-Prompt processing
+Benefit: runs natively on Windows with no WSL or Docker. AVX2 alone roughly doubled speed over the first build
+(writing 10.8 to 21.2 tok/s, prompt reading 50.6 to 95.1 tok/s on a 1.7K-token prompt).
 
-- Layer-major prefill over up to four 256-token chunks a pass, with the 128 and 64 token tails in the same pass and the
-  prefill graphs recorded at load.
-- Batched attention with one workgroup per KV head and token.
-- Prompt prefixes kept in host memory with their attention rows (LRU, `TQLLM_VK_PROMPT_CACHE_MB`, default 4096), saved
-  at turn ends, so a follow-up or a new task with the same system prompt starts from the kept state.
-- Double-buffered staging for expert uploads, large fills over four threads.
+### 2. Never read the same prompt twice
 
-Generation (speculative decoding, 8-token verify)
+- The state after a prompt is kept in system RAM (4 GB by default, `TQLLM_VK_PROMPT_CACHE_MB`), together with its
+  attention rows, and saved at the end of every turn. A follow-up message, an edited last reply, or a new agent task
+  with the same system prompt resumes from the kept state.
 
-- Missed experts beyond the first `TQLLM_VK_MISS_UPLOADS` (default 2) a layer run on the CPU (IQ4_XS and Q4_K rows in
-  `cpu_kquant`), overlapped with the card's resident experts. The CPU work items cover only the experts that were
-  picked.
-- Batch-8 dense matmuls on packed int8 dot products (`VK_KHR_shader_integer_dot_product`): activations quantized to
-  int8 per 32 columns, one dot4 in place of four FMAs (`matmul8q.comp`); matrices with few rows quantize once and give
-  each row 32 or 64 lanes (`q8act.comp`, `matmul8x.comp`). `TQLLM_VK_INT_DOT=0` turns this off.
-- Expert matvecs (`mvxg.comp`): IQ4_XS reads four quant bytes a load with its value table in shared memory, Q4_K
-  decodes its scales once a sub-block pair.
-- Verify-step attention split over 8 workgroups per (KV head, token) and merged.
+Benefit: uses the 48 GB of RAM to skip the slow part. Time to the first token of a follow-up dropped from about 18 s
+to 0.2 to 0.7 s. Coding agents resend the whole conversation every step, so this is the biggest single win for
+agent use.
 
-Diagnostics
+### 3. Faster prompt reading on a small card
 
-- `TQLLM_DEBUG=profile`: per-request reuse, prefill split (layers, uploads, expert passes) and per-round decode split.
-- `tqvk-run --profile-verify` / `--profile-prefill`: GPU time per kernel, with the matrix shape of each batched matmul.
-- `TQLLM_DEBUG=shader_info[:NAME]` (AMD): registers, LDS and scratch of every pipeline, and the disassembly of NAME.
+- The prompt is processed one layer at a time over up to four 256-token chunks, so each layer's experts are copied to
+  the card once for the whole prompt instead of once per chunk. The short leftover chunks join the same pass, and all
+  the GPU command lists are recorded once at load.
+- Attention over a batch runs one workgroup per KV head and token.
+- Expert copies go through two staging buffers so copying and computing overlap; large fills use four threads.
 
-## Results (RX 6600, Qwen4-35B-A3B UD-IQ4_XS + DFlash2 Q8_0, 24K context, 60 expert slots a layer)
+Benefit: fewer trips over the PCIe link. Cold prompt reading went from 99 to about 190 tokens a second on a
+2,284-token prompt.
 
-| Measure | Before this fork's speed work | Now |
-| --- | ---: | ---: |
-| Verify-8 GPU time per round (2.3K context) | 99 ms | 45 ms |
-| Generation, code prompt (greedy) | 31 tok/s | 62 to 71 tok/s |
-| Generation, prose prompt (greedy) | not measured | 35 to 39 tok/s |
-| Cold prompt reading, 2,284 tokens | 99 tok/s | 192 tok/s |
-| Follow-up or same-system-prompt request, time to first token | about 18 s | 0.2 to 0.7 s |
-| OpenCode agent task, "configuration precedence" | 44.8 s | 27.9 s |
+### 4. Splitting each step between the card and the CPU
 
-The int8 paths are not bit-identical to the FP32 ones: on a 315-token greedy reference the verify path agreed on
-306 to 309 positions, and every disagreement sat at a near-tie (top-2 logit margin 0.02 to 0.47, median margin 7.6).
+- When writing, missed experts beyond the first two a layer (`TQLLM_VK_MISS_UPLOADS`) are computed on the CPU
+  (IQ4_XS and Q4_K rows with AVX2) while the card computes the experts it already holds. The two halves run at the
+  same time and meet at the expert sum.
+- The CPU work covers only the experts that were actually picked.
+- The CPU side uses a third of the logical CPUs by default (`TQLLM_VK_THREADS`) and its workers sleep between layers,
+  so the desktop stays smooth.
 
-What limits it now: copying experts over PCIe (about 8 GB/s, 9 GB for a 512-token prompt), the card's FP32 prefill
-GEMMs, and the CPU half of each decode layer.
+Benefit: the slow PCIe link and the idle CPU cores now share the work. Copying a missed expert takes longer than
+computing it on the 5600X3D, so most misses never cross the link.
+
+### 5. Using the RX 6600's int8 hardware
+
+RDNA2 can multiply four 8-bit numbers in one instruction (`VK_KHR_shader_integer_dot_product`). Speculative decoding
+checks 8 drafted tokens per step, so most of the work is small batch-8 matrix products.
+
+- Batch-8 dense matmuls quantize the 8 activation rows to int8 (one scale per 32 values) and use packed int8 dot
+  products instead of four separate float multiplies (`matmul8q.comp`).
+- Matrices with few rows quantize the activations once and give each output row 32 or 64 lanes (`q8act.comp`,
+  `matmul8x.comp`), so the card's 28 compute units stay busy.
+- Expert matvecs (`mvxg.comp`): IQ4_XS reads four weight bytes per load with its lookup table in shared memory, and
+  Q4_K decodes its scales once per pair of sub-blocks.
+- Attention in the verify step is split over 8 workgroups per (KV head, token) and merged, so long contexts use the
+  whole card.
+
+`TQLLM_VK_INT_DOT=0` turns the int8 paths off. Benefit: GPU time per 8-token verify step fell from 99 ms to 45 ms.
+
+### 6. Tools to find the next bottleneck
+
+- `TQLLM_DEBUG=profile`: per request, how much of the prompt was reused, the prompt-reading split (layers, expert
+  copies, expert passes) and the per-step decode split (GPU, CPU experts, copies).
+- `tqvk-run --profile-verify` / `--profile-prefill`: GPU time per kernel, with the matrix shape of each batched
+  matmul.
+- `TQLLM_DEBUG=shader_info[:NAME]` (AMD): registers, shared memory and spills of every shader, and the disassembly of
+  NAME.
+
+Tried and dropped: an int8 version of the prompt-reading matmul (`gemmq`). It was slower than the existing float one
+on this card (840 vs 814 ms of GPU time per 256 tokens), so it is not included.
+
+## Results
+
+Same PC (RX 6600 8 GB, Ryzen 5 5600X3D, 48 GB RAM), Qwen4-35B-A3B UD-IQ4_XS with the DFlash2 Q8_0 drafter, 24K context,
+60 expert slots a layer, thinking off, greedy decoding.
+
+| Measure | Start of the speed work | Now | Change |
+| --- | ---: | ---: | ---: |
+| Writing speed, code | 31 tok/s | 62 to 71 tok/s | about 2.1x |
+| Writing speed, prose | not measured | 35 to 39 tok/s | |
+| GPU time per 8-token verify step (2.3K context) | 99 ms | 45 ms | 2.2x |
+| Reading a new 2,284-token prompt | 99 tok/s | about 190 tok/s | 1.9x |
+| First token of a follow-up or same-system-prompt request | about 18 s | 0.2 to 0.7 s | 25x or more |
+| OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
+| OpenCode agent task "atomic ledger update" | 48.0 s | 35.7 s | 1.3x |
+
+For reference, a Qwen4-35B-A3B fine-tune (Q4_K_M) under llama.cpp's Vulkan backend on this PC (experts split between the
+card and the CPU) wrote 14.9 to 16.8 tok/s and read prompts at 46.6 to 62.4 tok/s.
+
+Prose is slower than code because the drafter guesses fewer of its tokens right, so each verify step keeps fewer
+tokens.
+
+The int8 paths are not bit-identical to the float ones: on a 315-token greedy reference the verify path agreed on
+306 to 309 positions, and every disagreement sat at a near-tie (top-2 logit margin 0.02 to 0.47, against a median of
+7.6).
+
+What limits it now: copying experts over PCIe (about 8 GB/s, about 9 GB for a 512-token prompt), the card's float
+prompt-reading matmuls, and the CPU half of each decode step. A card with more memory or a full x16 link would cut the
+first; a faster disk only helps the first load.
 
 ## Run it
 
@@ -74,8 +138,17 @@ GEMMs, and the CPU half of each decode layer.
 ```
 
 `-VkDevice` picks the Vulkan device (vulkaninfo order) when the display runs on another card. Point any
-OpenAI-compatible client at `http://127.0.0.1:18081/v1`.
+OpenAI-compatible client (OpenCode, T3 Code, Continue, ...) at `http://127.0.0.1:18081/v1`.
 
-Settings that matter on an 8 GB card: `TQLLM_VK_EXPERT_SLOTS` (experts kept on the card per layer; 60 leaves room for
-24K context), `TQLLM_VK_MISS_UPLOADS` (missed experts copied per layer per step; the rest run on the CPU),
-`TQLLM_VK_THREADS` (CPU expert threads; default a third of the logical CPUs so the desktop stays smooth).
+Settings that matter on an 8 GB card:
+
+- `TQLLM_VK_EXPERT_SLOTS`: experts kept on the card per layer. 60 leaves room for a 24K context on 8 GB.
+- `TQLLM_VK_MISS_UPLOADS`: missed experts copied to the card per layer per step (default 2); the rest run on the CPU.
+- `TQLLM_VK_THREADS`: CPU expert threads. Default is a third of the logical CPUs so the desktop stays smooth.
+- `TQLLM_VK_PROMPT_CACHE_MB`: RAM kept for reusable prompts (default 4096).
+
+## Credit
+
+tqLLM, its engine, formats, expert cache and decoding methods are the work of David Y. Tan and the tqLLM contributors.
+See [NOTICE](../../NOTICE). If you publish results built on this, please credit tqLLM and tag
+[@coffeecup2020](https://x.com/coffeecup2020) on X, as the upstream project asks.
