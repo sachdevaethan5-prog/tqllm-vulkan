@@ -518,7 +518,7 @@ private:
     static constexpr uint32_t kBanks = 8;          // layer-major prefill: up to kBanks x kPrefill tokens per layer pass
     // expert groups (<= 16 assignments) of one pass of B tokens: B x 8 / 16 full ones plus one partial per expert
     static constexpr uint32_t group_cap(uint32_t B) { return B / 2 + 256; }
-    static constexpr uint32_t kMaxGroups = group_cap(kBanks * kPrefill);  // the group table's capacity
+    static constexpr uint32_t kMaxGroups = kBanks * kPrefill / 2 + 256;  // the group table's capacity: group_cap(kBanks * kPrefill)
     // the groups one expert pass of B tokens can need: B * 8 / 16 full groups plus one partial group per expert of the pass
     static constexpr uint32_t kQsaHeads = 4, kQsaDim = 128, kQsaRing = 512;  // ring > kPrefill + ratio: a batch's blocks
     SamplingParams sp_;
