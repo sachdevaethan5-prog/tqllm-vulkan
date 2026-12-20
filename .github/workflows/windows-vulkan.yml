@@ -1,0 +1,50 @@
+name: windows-vulkan
+
+on:
+  push:
+    branches: [main, win-vulkan]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-vulkan:
+    name: Windows MSVC + Vulkan build (tqserve, tqvk-run)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.2.1
+        with:
+          version: 1.4.309.0
+          cache: true
+
+      - name: MSVC environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV } }
+          "$env:VULKAN_SDK\Bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Configure (Vulkan only, no CUDA)
+        shell: pwsh
+        run: |
+          glslangValidator --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF -DTQLLM_VULKAN=ON -DBUILD_TESTING=OFF
+
+      - name: Build tqserve and tqvk-run
+        shell: pwsh
+        run: |
+          cmake --build build --target tqserve tqvk-run -- -k 0
+
+      - name: Upload Windows Vulkan binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tqllm-windows-vulkan
+          path: |
+            build/tqserve.exe
+            build/tqvk-run.exe

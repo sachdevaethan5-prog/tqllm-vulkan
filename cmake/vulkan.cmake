@@ -99,7 +99,11 @@ target_sources(tqllm PRIVATE ${TQLLM_VULKAN_SOURCES} src/engine/model.cpp src/en
                src/core/gguf_mapped.cpp)
 add_dependencies(tqllm tqvk_shaders)
 # inkling_situ.hpp must not be fused into fma: its mul / add steps equal the activation shader's bit for bit
-set_source_files_properties(${TQ_VK_SRC}/engine_inkling_vulkan.cpp tests/vulkan_ops.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+if(NOT MSVC)
+  set_source_files_properties(${TQ_VK_SRC}/engine_inkling_vulkan.cpp tests/vulkan_ops.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+else()
+  set_source_files_properties(${TQ_VK_SRC}/engine_inkling_vulkan.cpp tests/vulkan_ops.cpp PROPERTIES COMPILE_OPTIONS /fp:precise)
+endif()
 target_include_directories(tqllm PRIVATE ${TQ_VK_GEN} ${TQ_VK_SRC})
 target_link_libraries(tqllm PUBLIC Vulkan::Vulkan Threads::Threads)
 target_compile_definitions(tqllm PUBLIC TQLLM_WITH_VULKAN=1)
