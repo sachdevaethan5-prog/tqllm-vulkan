@@ -4,6 +4,7 @@
 #include "gguf_mapped.hpp"
 #include "vk_device.hpp"
 #include "vk_layout.hpp"
+#include "vk_prompt_prefix.hpp"
 #include "cpu_moe.hpp"
 #include "cpu_kquant.hpp"
 #include "moe.hpp"
@@ -96,7 +97,8 @@ int meta_int(const GgufFile & f, const std::string & key) {
 
 class VulkanQwen35 final : public Engine {
 public:
-    VulkanQwen35(const std::string & path, uint32_t context) : map_(path) {
+    VulkanQwen35(const std::string & path, uint32_t context, bool prompt_cache)
+        : keep_prompt_(prompt_cache), map_(path) {
         const GgufFile & f = map_.file();
         const std::string arch = f.str("general.architecture");
         moe_ = arch == "qwen35moe";
@@ -216,11 +218,32 @@ public:
             ptiles_ = dev_.host_buffer((pairs / 64 + 257) * 16); ptiles_dev_ = dev_.device_buffer((pairs / 64 + 257) * 16);
             ppairs_ = dev_.host_buffer(pairs * 8); ppairs_dev_ = dev_.device_buffer(pairs * 8);
         }
+        if (keep_prompt_) make_prompt_checkpoint();
         reset_state();
         note = "Vulkan " + dev_.name() + note;
     }
 
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
+        live_tokens_.clear();
+        checkpoint_tokens_.clear();
+        return run_step(token, pos, sample, capture);
+    }
+
+    bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
+        live_tokens_.clear();
+        checkpoint_tokens_.clear();
+        run_prefill(tokens, pos);
+        return true;
+    }
+
+    uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const override {
+        if (slot != 0 || !keep_prompt_) return 0;
+        return std::max(vk::reusable_prompt_prefix(live_tokens_, prompt),
+                        vk::reusable_prompt_prefix(checkpoint_tokens_, prompt));
+    }
+
+private:
+    uint32_t run_step(uint32_t token, uint32_t pos, bool sample, float * capture) {
         if (pos >= context_) throw std::out_of_range("position beyond the context");
         if (token >= vocab_) throw std::out_of_range("token id beyond the vocabulary");
         if (pos == 0) reset_state();
@@ -240,8 +263,8 @@ public:
         return next;
     }
     // prompt tokens at positions pos .. pos + n - 1 without the LM head, kChunk tokens per pass over the weights
-    bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
-        if (tokens.empty()) return true;
+    void run_prefill(std::span<const uint32_t> tokens, uint32_t pos, uint32_t save_at = 0) {
+        if (tokens.empty()) return;
         if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
         if (pos == 0) reset_state();
         // MoE: when the prompt crosses a step of decode's replan schedule, each layer's resident set is re-planned in every
@@ -272,15 +295,20 @@ public:
                 gs[size_t(layers_)]->run();
                 for (auto & c : hot_copy_) if (c) c->wait();
                 moe_steps_ += n;
-                continue;
+            } else {
+                bound_cache(prefill_graphs_, n);
+                auto & g = prefill_graphs_[n];
+                if (!g) g = record_prefill(n);
+                g->run();
             }
-            bound_cache(prefill_graphs_, n);
-            auto & g = prefill_graphs_[n];
-            if (!g) g = record_prefill(n);
-            g->run();
+            if (pos + at + n == save_at) {
+                checkpoint_tokens_.clear();
+                if (save_prompt_) save_prompt_->run();
+            }
         }
-        return true;
     }
+
+public:
     // incremental serving (tqserve streams token by token): prefill, then one step per advance; greedy on the card, or
     // temperature / top-k / top-p / penalties over the 16 largest logits on the host (token_sampling.hpp)
     bool incremental() const override { return true; }
@@ -296,10 +324,22 @@ public:
         if (prompt.size() + count > context_) throw std::runtime_error("request exceeds context capacity");
         const auto t0 = std::chrono::steady_clock::now();
         out_.clear();
-        if (prompt.size() > 1) prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
-        pos_ = uint32_t(prompt.size()) - 1;
+        const uint32_t reused = prefix_reuse(0, prompt);
+        const bool restore = reused != 0 && reused != live_tokens_.size();
+        live_tokens_.clear();
+        if (!reused) checkpoint_tokens_.clear();
+        if (restore && restore_prompt_) restore_prompt_->run();
+
+        // Keep the last complete prefill batch. If the client rewrites the generated
+        // answer or chat delimiters, we can still reuse the earlier K/V and GDN state.
+        pos_ = static_cast<uint32_t>(prompt.size() - 1);
+        const uint32_t checkpoint = reused + ((pos_ - reused) / kChunk) * kChunk;
+        const bool save = keep_prompt_ && checkpoint > reused;
+        run_prefill(std::span(prompt).subspan(reused, pos_ - reused), reused, save ? checkpoint : 0);
+        if (save) checkpoint_tokens_.assign(prompt.begin(), prompt.begin() + checkpoint);
         count_ = count;
         out_.push_back(next_token(prompt.back()));
+        if (keep_prompt_) live_tokens_ = prompt;
         if (first_hook_) first_hook_();
         const auto t1 = std::chrono::steady_clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -308,7 +348,14 @@ public:
     }
     bool spec_advance() override {
         if (out_.empty() || out_.size() >= count_ || (!ignore_eos_ && (out_.back() == eos_ || is_stop(out_.back())))) return false;
-        out_.push_back(next_token(out_.back()));
+        const uint32_t token = out_.back();
+        try {
+            out_.push_back(next_token(token));
+            if (keep_prompt_ && !live_tokens_.empty()) live_tokens_.push_back(token);
+        } catch (...) {
+            live_tokens_.clear();
+            throw;
+        }
         ++steps_;
         return out_.size() < count_;
     }
@@ -331,6 +378,8 @@ public:
     size_t kv_token_bytes() const override { return size_t(layers_ / interval_) * kv_heads_ * hd_ * 2 * 2; }
     size_t kv_device_bytes() const override { return kv_token_bytes() * context_; }
     std::string profile(uint32_t token, uint32_t pos) {
+        live_tokens_.clear();
+        checkpoint_tokens_.clear();
         const uint32_t in[2] = {token, pos};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         auto g = record(true, false, true);
@@ -340,6 +389,8 @@ public:
     // GPU time per kernel of one prefill pass over the first min(n, kChunk) tokens at position 0 (dense models)
     std::string profile_prefill(const std::vector<uint32_t> & tokens) {
         if (moe_) throw std::invalid_argument("prefill profile: dense models only");
+        live_tokens_.clear();
+        checkpoint_tokens_.clear();
         const uint32_t n = uint32_t(std::min<size_t>(kChunk, tokens.size()));
         reset_state();
         std::memcpy(ids_.mapped, tokens.data(), n * 4);
@@ -380,6 +431,8 @@ private:
     SamplingParams sp_;
     std::mt19937_64 rng_{0};
     bool ignore_eos_ = false;
+    bool keep_prompt_;
+    std::vector<uint32_t> live_tokens_, checkpoint_tokens_;
     std::function<void()> first_hook_;
     std::vector<uint32_t> out_;
     uint32_t pos_ = 0, count_ = 0;
@@ -389,7 +442,7 @@ private:
     bool is_stop(uint32_t t) const { return std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end(); }
     // the token after `token` at pos_ (then pos_ advances)
     uint32_t next_token(uint32_t token) {
-        const uint32_t greedy = step(token, pos_++, true, nullptr);
+        const uint32_t greedy = run_step(token, pos_++, true, nullptr);
         if (sp_.temperature <= 0.f) return greedy;
         const auto l = last_logits();
         std::vector<uint32_t> ids(l.size());
@@ -400,6 +453,8 @@ private:
         return draw(top_dist(top, ids.data(), sp_, out_), rng_);
     }
     vk::Device dev_;
+    Buffer prompt_checkpoint_;
+    std::unique_ptr<Graph> save_prompt_, restore_prompt_;
     MappedGguf map_;
     int layers_, hidden_, ffn_, heads_, kv_heads_, hd_, rot_, kh_, vh_, dk_, dv_, conv_, interval_;
     bool moe_ = false;
@@ -728,6 +783,24 @@ private:
     void reset_state() {
         for (auto & L : L_)
             if (!L.attention) { dev_.fill_zero(L.hist); dev_.fill_zero(L.state); }
+    }
+
+    void make_prompt_checkpoint() {
+        size_t bytes = 0;
+        for (const auto & layer : L_) if (!layer.attention) bytes += layer.hist.bytes + layer.state.bytes;
+        if (!bytes) return;
+        prompt_checkpoint_ = dev_.host_buffer(bytes);
+        save_prompt_ = std::make_unique<Graph>(dev_);
+        restore_prompt_ = std::make_unique<Graph>(dev_);
+        size_t offset = 0;
+        for (const auto & layer : L_) {
+            if (layer.attention) continue;
+            for (const Buffer * recurrent : {&layer.hist, &layer.state}) {
+                save_prompt_->copy(*recurrent, 0, prompt_checkpoint_, offset, recurrent->bytes);
+                restore_prompt_->copy(prompt_checkpoint_, offset, *recurrent, 0, recurrent->bytes);
+                offset += recurrent->bytes;
+            }
+        }
     }
 
     // ---- recording ----
@@ -1146,9 +1219,9 @@ std::vector<float> vulkan_last_logits(Engine & engine) {
 }
 
 std::unique_ptr<Engine> make_vulkan_qwen35_engine(const std::string & weights, const std::string &, uint32_t context, int slots,
-                                                  const EngineOptions &) {
+                                                  const EngineOptions & options) {
     if (slots != 1) throw std::invalid_argument("not built for Vulkan: more than one slot");
-    return std::make_unique<VulkanQwen35>(weights, context);
+    return std::make_unique<VulkanQwen35>(weights, context, !options.prompt_cache_set || options.prompt_cache);
 }
 
 }  // namespace tqllm

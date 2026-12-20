@@ -112,6 +112,10 @@ target_include_directories(tqvk-run PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CM
 target_link_libraries(tqvk-run PRIVATE tqllm)
 install(TARGETS tqvk-run RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(BUILD_TESTING)
+  add_executable(test-vulkan-prompt-prefix tests/vulkan_prompt_prefix.cpp)
+  target_include_directories(test-vulkan-prompt-prefix PRIVATE ${TQ_VK_SRC})
+  add_test(NAME vulkan-prompt-prefix COMMAND test-vulkan-prompt-prefix)
+  set_tests_properties(vulkan-prompt-prefix PROPERTIES LABELS cpu)
   # kernel oracles against host dequantisation (src/formats/weight/dequant.cpp); exit 77 (skipped) without a Vulkan GPU
   add_executable(test-vulkan-ops tests/vulkan_ops.cpp)
   target_include_directories(test-vulkan-ops PRIVATE ${TQ_VK_SRC} ${TQ_VK_GEN} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
