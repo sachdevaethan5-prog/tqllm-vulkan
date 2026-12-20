@@ -182,7 +182,11 @@ public:
             nhost_ = dev_.host_buffer(size_t(hidden_) * 4);
             sh_ = act(hidden_);
             // the caller and 5 more threads on the 6 cores of the first SMT siblings (logical CPUs 0..5 on a Ryzen 5 3600)
-            const int threads = std::max(1, std::min(6, int(std::thread::hardware_concurrency()) / 2));
+            int threads = std::max(1, std::min(6, int(std::thread::hardware_concurrency()) / 2));
+            if (const char * env = std::getenv("TQLLM_VK_THREADS")) {
+                const int n = std::atoi(env);
+                if (n >= 1 && n <= 64) threads = n;
+            }
             std::vector<int> cores;
             for (int c = 0; c < threads; ++c) cores.push_back(c);
             pool_ = std::make_unique<cpu::SpinPool>(threads, cores);
@@ -518,7 +522,12 @@ private:
                             hidden_ % 256 == 0 && expert_ff_ % 256 == 0;
             eligible += L.gpu_experts;
         }
-        const size_t margin = size_t(640) << 20, heap = dev_.device_heap(), used = dev_.device_bytes();
+        size_t margin_mb = 640;
+        if (const char * env = std::getenv("TQLLM_VK_MARGIN_MB")) {
+            const int m = std::atoi(env);
+            if (m >= 64 && m <= 4096) margin_mb = size_t(m);
+        }
+        const size_t margin = margin_mb << 20, heap = dev_.device_heap(), used = dev_.device_bytes();
         const size_t per_expert = size_t(L_[0].bank.gate_bytes + L_[0].bank.up_bytes + L_[0].bank.down_bytes);
         slots_ = eligible && heap > used + margin ? int(std::min<size_t>(size_t(experts_), (heap - used - margin) / per_expert / size_t(eligible))) : 0;
         for (auto & L : L_) {

@@ -33,11 +33,15 @@ jobs:
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV } }
 
-      - name: Configure (Vulkan only, no CUDA)
+      - name: Configure (Vulkan only, clang-cl + AVX2 for fast CPU MoE experts)
         shell: pwsh
         run: |
           glslangValidator --version
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF -DTQLLM_VULKAN=ON -DBUILD_TESTING=OFF
+          clang-cl --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_CXX_FLAGS="/arch:AVX2" `
+            -DTQLLM_CUDA=OFF -DTQLLM_VULKAN=ON -DBUILD_TESTING=OFF
 
       - name: Build tqserve and tqvk-run
         shell: pwsh
