@@ -19,6 +19,14 @@ flags:
     kind: user
     default: "-"
     doc: "N: Vulkan qwen4exp keeps at most N routed experts per layer on the card (default: what the card has left)"
+  - name: TQLLM_VK_MARGIN_MB
+    kind: user
+    default: "640"
+    doc: "MiB (64-4096): Vulkan Qwen3 MoE device memory to leave free when sizing the hot expert cache"
+  - name: TQLLM_VK_THREADS
+    kind: user
+    default: "auto"
+    doc: "N (1-64): Vulkan Qwen3 MoE host expert threads (default: half the logical CPUs, clamped to 1-6)"
   - name: TQLLM_DEBUG
     kind: debug
     default: "off"
