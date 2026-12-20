@@ -22,6 +22,8 @@
 #include "token_sampling.hpp"
 #include "../../models/qwen/qwen4exp/qwen4exp.hpp"
 #include <algorithm>
+#include <thread>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1011,7 +1013,21 @@ private:
         const auto t0 = std::chrono::steady_clock::now();
         size_t done = 0;
         for (const auto & [m, t] : list) done += m->warm_tensor(t, 2);
-        std::cerr << "q4vk: read " << (done >> 20) << " MiB of n-gram table and experts into the page cache in "
+        // then fault every page into this process's mapping once: a cached page still costs a soft fault on first touch
+        // through the view (~400 for one expert's 1.6 MB), which put ~1.6 ms a layer on the verify pass's miss copies
+        const size_t page = os::page_size();
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        for (int w = 0; w < 4; ++w)
+            pool.emplace_back([&] {
+                for (size_t i; (i = next.fetch_add(1)) < list.size();) {
+                    const auto v = list[i].first->tensor(list[i].second);
+                    volatile unsigned char sink = 0;
+                    for (size_t at = 0; at < v.size; at += page) sink = sink + static_cast<unsigned char>(v.data[at]);
+                }
+            });
+        for (auto & t : pool) t.join();
+        std::cerr << "q4vk: read " << (done >> 20) << " MiB of n-gram table and experts into memory in "
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
     }
 
