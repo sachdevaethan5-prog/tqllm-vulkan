@@ -1,5 +1,6 @@
 // CPU K-quant expert matvec (see cpu_kquant.hpp). Block layouts follow src/formats/weight/dequant.cpp (q2k .. q6k).
 #include "cpu_kquant.hpp"
+#include "cpu_features.hpp"
 
 #include <algorithm>
 #include <array>
@@ -968,7 +969,7 @@ __attribute__((target("avx2"))) bool quantize_x_block_avx2(const float * x, int 
 }
 
 bool have_avx2() {
-    static const bool v = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+    static const bool v = supports_avx2_fma_f16c();
     return v;
 }
 #endif

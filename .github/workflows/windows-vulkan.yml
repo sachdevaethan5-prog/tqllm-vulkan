@@ -40,7 +40,7 @@ jobs:
           clang-cl --version
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
-            -DCMAKE_CXX_FLAGS="/EHsc /arch:AVX2" `
+            -DCMAKE_CXX_FLAGS="/EHsc" `
             -DTQLLM_CUDA=OFF -DTQLLM_VULKAN=ON -DBUILD_TESTING=OFF
 
       - name: Build tqserve and tqvk-run

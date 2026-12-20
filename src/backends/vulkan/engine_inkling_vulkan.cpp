@@ -2,6 +2,7 @@
 #include "vk_device.hpp"
 #include "vk_layout.hpp"
 #include "cpu_moe.hpp"
+#include "cpu_features.hpp"
 #include "dequant.hpp"
 #include "gguf_mapped.hpp"
 #include "hot_experts.hpp"
@@ -108,7 +109,7 @@ __attribute__((target("avx2,fma"))) void multiply_four_avx2(std::span<const floa
 
 #ifdef TQ_INKLING_LIBMVEC
 bool use_simd_activation() {
-    static const bool enabled = __builtin_cpu_supports("avx2");
+    static const bool enabled = cpu::supports_avx2();
     return enabled;
 }
 
@@ -130,7 +131,7 @@ __attribute__((target("avx2"))) void control_simd(Floats & value, const Floats &
 Floats multiply(std::span<const float> weights, std::span<const float> input) {
     Floats out(weights.size() / input.size());
 #ifdef TQ_INKLING_AVX2
-    static const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    static const bool avx2 = cpu::supports_avx2_fma();
     if (avx2) {
         multiply_avx2(weights, input, out);
         return out;
@@ -145,7 +146,7 @@ std::array<Floats, batch_width> multiply_four(std::span<const float> weights,
         const std::array<Floats, batch_width> & input) {
     std::array<Floats, batch_width> out;
 #ifdef TQ_INKLING_AVX2
-    static const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    static const bool avx2 = cpu::supports_avx2_fma();
     if (avx2) {
         for (auto & result : out) result.resize(weights.size() / input[0].size());
         multiply_four_avx2(weights, input, out);

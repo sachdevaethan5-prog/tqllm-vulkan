@@ -2,6 +2,7 @@
 // Inkling-2 expert activation (SiTU) and its int8 requantization on the CPU, bit-equal to
 // shaders/inkling_expert_activate.comp (tests/vulkan_ops.cpp checks it)
 #include "cpu_kquant.hpp"
+#include "cpu_features.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -101,7 +102,7 @@ inline void activate(float * gate, const float * up, uint32_t cols, float gs, fl
     const float igc = 1.f / gc, iuc = 1.f / uc;
     uint32_t i = 0;
 #ifdef TQ_SITU_AVX2
-    static const bool avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    static const bool avx2 = cpu::supports_avx2_fma();
     if (avx2) { values8(gate, up, cols & ~7u, gs, us, gc, igc, uc, iuc); i = cols & ~7u; }
 #endif
     for (; i < cols; ++i) gate[i] = value(gate[i] * gs, up[i] * us, gc, igc, uc, iuc);
