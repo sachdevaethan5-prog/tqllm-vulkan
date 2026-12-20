@@ -272,7 +272,8 @@ public:
         sd_ = banked(sd_all_, sd_b_, B * H, false); ey_ = banked(ey_all_, ey_b_, B * size_t(8) * H, false);
         eg_ = banked(eg_all_, eg_b, B * size_t(8) * eff_, false); eu_ = banked(eu_all_, eu_b, B * size_t(8) * eff_, false);
         rlog_ = banked(rlog_all_, rlog_b_, B * size_t(experts_ + 1), true);
-        nrm_ = act(B * HC); hy_ = act(B * size_t(low_ + hc_)); hl_in_ = act(B * size_t(low_));
+        // hy_ carries the ffn hc inject from a layer's graph into the next layer's hc_combine, so it is banked too
+        nrm_ = act(B * HC); hy_ = banked(hy_all_, hy_b_, B * size_t(low_ + hc_), false); hl_in_ = act(B * size_t(low_));
         hl_ = act(B * HC); blk_ = act(B * H);
         qg_ = act(B * size_t(2 * heads_ * hd_)); kb_ = act(B * size_t(kv_heads_ * hd_));
         vb_ = act(B * size_t(kv_heads_ * hd_)); ao_ = act(B * size_t(heads_ * hd_));
@@ -1045,8 +1046,8 @@ private:
     std::map<std::string, MergedSplit> stacked_;
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
     // layer-major prefill: the banked buffers (all kBanks chunks) and their per-chunk views; graphs per bank and per size
-    Buffer res_all_, mix_all_, sd_all_, ey_all_, eg_all_, eu_all_, rlog_all_, feat_all_;
-    std::array<Buffer, 4> res_b_, mix_b_, sd_b_, ey_b_, rlog_b_, feat_b_;
+    Buffer hy_all_, res_all_, mix_all_, sd_all_, ey_all_, eg_all_, eu_all_, rlog_all_, feat_all_;
+    std::array<Buffer, 4> hy_b_, res_b_, mix_b_, sd_b_, ey_b_, rlog_b_, feat_b_;
     std::array<std::vector<std::unique_ptr<Graph>>, 4> bank_layer_;
     std::map<uint32_t, std::vector<std::unique_ptr<Graph>>> bank_exp_;
     bool banked_prefill_ = !debug_on("prefill_256");
@@ -2252,7 +2253,7 @@ private:
     }
     // f() with bank j's buffers in the members (j < 0: all banks, as the expert passes and the drafter's features take them)
     template <class F> void with_bank(int j, F && f) {
-        const Buffer res = res_, mix = mix_, sd = sd_, ey = ey_, eg = eg_, eu = eu_, rlog = rlog_, feat = feat_;
+        const Buffer hy = hy_, res = res_, mix = mix_, sd = sd_, ey = ey_, eg = eg_, eu = eu_, rlog = rlog_, feat = feat_;
         std::vector<Buffer> w(L_.size());
         for (size_t l = 0; l < L_.size(); ++l) {
             w[l] = L_[l].weights;
@@ -2260,11 +2261,11 @@ private:
         }
         if (j < 0) { mix_ = mix_all_; ey_ = ey_all_; eg_ = eg_all_; eu_ = eu_all_; rlog_ = rlog_all_; if (drafter_) feat_ = feat_all_; }
         else {
-            res_ = res_b_[size_t(j)]; mix_ = mix_b_[size_t(j)]; sd_ = sd_b_[size_t(j)]; ey_ = ey_b_[size_t(j)]; rlog_ = rlog_b_[size_t(j)];
+            hy_ = hy_b_[size_t(j)]; res_ = res_b_[size_t(j)]; mix_ = mix_b_[size_t(j)]; sd_ = sd_b_[size_t(j)]; ey_ = ey_b_[size_t(j)]; rlog_ = rlog_b_[size_t(j)];
             if (drafter_) feat_ = feat_b_[size_t(j)];
         }
         auto restore = [&] {
-            res_ = res; mix_ = mix; sd_ = sd; ey_ = ey; eg_ = eg; eu_ = eu; rlog_ = rlog; feat_ = feat;
+            hy_ = hy; res_ = res; mix_ = mix; sd_ = sd; ey_ = ey; eg_ = eg; eu_ = eu; rlog_ = rlog; feat_ = feat;
             for (size_t l = 0; l < L_.size(); ++l) L_[l].weights = w[l];
         };
         try { f(); } catch (...) { restore(); throw; }
