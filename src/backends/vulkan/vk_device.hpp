@@ -69,6 +69,8 @@ public:
     // stamps() names the dispatch each timestamp closes
     void profile() { profile_ = true; timestamp(0); }
     const std::vector<std::string> & stamps() const { return stamps_; }
+    // profiling: appended to the next dispatch's stamp name (e.g. a matrix shape)
+    void label(std::string s) { if (profile_) label_ = std::move(s); }
 private:
     Device & d_;
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
@@ -79,6 +81,7 @@ private:
     bool open_ = true, dirty_ = false, profile_ = false, pending_ = false;
     VkFence fence_ = VK_NULL_HANDLE;
     std::vector<std::string> stamps_;
+    std::string label_;
     VkDescriptorSet allocate(const Pipeline & p);
 };
 

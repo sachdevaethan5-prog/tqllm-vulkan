@@ -1779,6 +1779,7 @@ private:
             g.dispatch(dev_.pipeline(std::string("matvec_") + mat_suffix(m.type)), {m.buf, in, out}, push, sizeof(push), gx, gy);
     }
     void matvec_b8(Graph & g, const Mat & m, const Arg & in, const Arg & out, bool accumulate) {
+        g.label(" " + std::to_string(m.cols) + "x" + std::to_string(m.rows));
         const uint32_t acc = accumulate ? 1u : 0u;
         auto groups2 = [](uint32_t groups, uint32_t & gx, uint32_t & gy) { gx = groups <= 65535 ? groups : 32768; gy = (groups + gx - 1) / gx; };
         uint32_t gx, gy;

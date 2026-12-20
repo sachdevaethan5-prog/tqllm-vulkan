@@ -455,7 +455,8 @@ void Graph::dispatch(const Pipeline & p, const std::vector<Arg> & args, const vo
     dirty_ = true;
     if (profile_ && stamps_.size() + 1 < kQueries) {
         barrier();
-        stamps_.push_back(p.name);
+        stamps_.push_back(p.name + label_);
+        label_.clear();
         timestamp(uint32_t(stamps_.size()));
     }
 }
