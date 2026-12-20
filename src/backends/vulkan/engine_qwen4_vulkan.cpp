@@ -328,6 +328,13 @@ public:
         if (keep_prompt_) for (auto & c : checkpoints_) make_prompt_checkpoint(c);
         reset_state();
         stats_on_ = debug_on("profile");
+        {
+            const auto tr = std::chrono::steady_clock::now();
+            record_bank_graphs();
+            if (stats_on_)
+                std::cerr << "q4vk: recorded the prefill graphs in "
+                          << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count() << " ms\n";
+        }
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
         if (qsa_) note += ", QSA top-" + std::to_string(budget_) + " beyond " + std::to_string(qwidth_) + " positions";
         if (drafter_) note += ", DFlash2 (" + std::to_string(drafter_->vram_bytes() >> 20) + " MiB)";
@@ -416,26 +423,7 @@ public:
         size_t i = 0;
         if (pos == 0 && !tokens.empty()) { reset_state(); }
         const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
-        while (i + kPrefill <= tokens.size()) {
-            if (const uint32_t banks = banks_for((tokens.size() - i) / kPrefill); banks > 1) {
-                step_prefill_banks(&tokens[i], banks, pos + uint32_t(i));
-                i += size_t(banks) * kPrefill;
-                continue;
-            }
-            step_prefill_gemm(&tokens[i], kPrefill, pos + uint32_t(i));
-            inject_prefill_feats(kPrefill, pos + uint32_t(i));
-            i += kPrefill;
-        }
-        while (i + kPrefill128 <= tokens.size()) {
-            step_prefill_gemm(&tokens[i], kPrefill128, pos + uint32_t(i));
-            inject_prefill_feats(kPrefill128, pos + uint32_t(i));
-            i += kPrefill128;
-        }
-        while (i + kPrefill64 <= tokens.size()) {
-            step_prefill_gemm(&tokens[i], kPrefill64, pos + uint32_t(i));
-            inject_prefill_feats(kPrefill64, pos + uint32_t(i));
-            i += kPrefill64;
-        }
+        if (!tokens.empty()) i = prefill_chunks(tokens.data(), tokens.size(), pos);
         while (use_p16 && i + kPrefill16 <= tokens.size()) {
             step_batch(&tokens[i], kPrefill16, pos + uint32_t(i), kPrefill16, false, false, nullptr);
             inject_prefill_feats(kPrefill16, pos + uint32_t(i));
@@ -558,26 +546,8 @@ public:
         }
         if (sp_.temperature <= 0.f) {
             const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
-            while (P - i > kPrefill) {
-                if (const uint32_t banks = banks_for((P - i - 1) / kPrefill); banks > 1) {
-                    step_prefill_banks(&prompt[i], banks, uint32_t(i));
-                    i += size_t(banks) * kPrefill;
-                    continue;
-                }
-                step_prefill_gemm(&prompt[i], kPrefill, uint32_t(i));
-                inject_prefill_feats(kPrefill, uint32_t(i));
-                i += kPrefill;
-            }
-            while (P - i > kPrefill128) {
-                step_prefill_gemm(&prompt[i], kPrefill128, uint32_t(i));
-                inject_prefill_feats(kPrefill128, uint32_t(i));
-                i += kPrefill128;
-            }
-            while (P - i > kPrefill64) {
-                step_prefill_gemm(&prompt[i], kPrefill64, uint32_t(i));
-                inject_prefill_feats(kPrefill64, uint32_t(i));
-                i += kPrefill64;
-            }
+            // at least one token left for the first token's logits
+            i += prefill_chunks(&prompt[i], P - i - 1, uint32_t(i));
             while (use_p16 && P - i > kPrefill16) {
                 step_batch(&prompt[i], kPrefill16, uint32_t(i), kPrefill16, false, false, nullptr);
                 inject_prefill_feats(kPrefill16, uint32_t(i));
@@ -1048,7 +1018,7 @@ private:
     // layer-major prefill: the banked buffers (all kBanks chunks) and their per-chunk views; graphs per bank and per size
     Buffer hy_all_, res_all_, mix_all_, sd_all_, ey_all_, eg_all_, eu_all_, rlog_all_, feat_all_;
     std::array<Buffer, 4> hy_b_, res_b_, mix_b_, sd_b_, ey_b_, rlog_b_, feat_b_;
-    std::array<std::vector<std::unique_ptr<Graph>>, 4> bank_layer_;
+    std::array<std::map<uint32_t, std::vector<std::unique_ptr<Graph>>>, 4> bank_layer_;  // [bank][rows][layer]
     std::map<uint32_t, std::vector<std::unique_ptr<Graph>>> bank_exp_;
     bool banked_prefill_ = !debug_on("prefill_256");
     std::unique_ptr<vk::VkDflash2> drafter_;
@@ -1401,8 +1371,9 @@ private:
     }
 
     // ---- 2-pass resident-first routed experts for B = 32 / 64 prefill ----
+    // rows 0 .. B - 1, or with `bank_rows` the first bank_rows[j] rows of each kPrefill-row bank j < B / kPrefill
     void route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_graph,
-                                 const std::function<void(Graph &)> & on_run = {}) {
+                                 const std::function<void(Graph &)> & on_run = {}, const uint32_t * bank_rows = nullptr) {
         using clk = std::chrono::steady_clock;
         const auto tr0 = stats_on_ ? clk::now() : clk::time_point{};
         const float * rbase = static_cast<const float *>(rlog_.mapped);
@@ -1410,6 +1381,7 @@ private:
         std::vector<int> ids(static_cast<size_t>(experts_));
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_exp(static_cast<size_t>(experts_));
         for (uint32_t t = 0; t < B; ++t) {
+            if (bank_rows && t % kPrefill >= bank_rows[t / kPrefill]) { t = (t / kPrefill + 1) * kPrefill - 1; continue; }
             const float * lg = rbase + size_t(t) * size_t(experts_ + 1);
             float mx = lg[0];
             for (int e = 1; e < experts_; ++e) mx = std::max(mx, lg[e]);
@@ -2271,55 +2243,105 @@ private:
         try { f(); } catch (...) { restore(); throw; }
         restore();
     }
-    // banks x kPrefill prompt tokens at pos0, layer by layer: each layer runs over every bank, then its experts once over all
-    // of them, so a missed expert is uploaded once per layer for the lot instead of once per kPrefill tokens. The same
-    // kernels on the same rows as step_prefill_gemm, only the expert passes group the rows of several banks.
-    void step_prefill_banks(const uint32_t * tokens, uint32_t banks, uint32_t pos0) {
+    // the graphs of bank j for `rows` tokens, recorded the first time
+    std::vector<std::unique_ptr<Graph>> & bank_layers(uint32_t j, uint32_t rows) {
+        auto & gl = bank_layer_[j][rows];
+        if (gl.empty()) with_bank(int(j), [&] { for (int l = 0; l < layers_; ++l) gl.push_back(record_p_layer(l, rows)); });
+        return gl;
+    }
+    std::vector<std::unique_ptr<Graph>> & bank_experts(uint32_t banks) {
+        auto & ge = bank_exp_[banks];
+        if (ge.empty()) with_bank(-1, [&] { for (int l = 0; l + 1 < layers_; ++l) ge.push_back(record_p_exp(l, banks * kPrefill)); });
+        return ge;
+    }
+    // the layer-major prefill's graphs for whole chunks, at load: recording them is seconds the first prompt would wait
+    void record_bank_graphs() {
+        for (uint32_t b : {kPrefill, kPrefill128, kPrefill64}) {
+            auto & gl = (b == kPrefill) ? graphs_p256_layer_ : (b == kPrefill128) ? graphs_p128_layer_ : graphs_p64_layer_;
+            auto & ge = (b == kPrefill) ? graphs_p256_exp_ : (b == kPrefill128) ? graphs_p128_exp_ : graphs_p64_exp_;
+            if (!gl.empty()) continue;
+            for (int l = 0; l < layers_; ++l) gl.push_back(record_p_layer(l, b));
+            for (int l = 0; l + 1 < layers_; ++l) ge.push_back(record_p_exp(l, b));
+        }
+        if (!banked_prefill_) return;
+        for (uint32_t j = 0; j < kBanks; ++j) bank_layers(j, kPrefill);
+        for (uint32_t n = 2; n <= kBanks; ++n) bank_experts(n);
+    }
+    // banks chunks of rows[j] (kPrefill, kPrefill128 or kPrefill64) prompt tokens at pos0, layer by layer: each layer runs
+    // over every chunk, then its experts once over all of them, so a missed expert is uploaded once per layer for the lot
+    // instead of once per chunk. Chunk j sits at row j * kPrefill of the banked buffers. The same kernels on the same rows
+    // as step_prefill_gemm, only the expert passes group the rows of several chunks.
+    void step_prefill_banks(const uint32_t * tokens, const uint32_t * rows, uint32_t banks, uint32_t pos0) {
         using clk = std::chrono::steady_clock;
-        const uint32_t B = kPrefill, S = banks * B;
+        const uint32_t S = banks * kPrefill;
         const char * emb_base = map_.tensor("token_embd.weight").data;
         const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
+        uint32_t at[kBanks] = {};
+        for (uint32_t j = 1; j < banks; ++j) at[j] = at[j - 1] + rows[j - 1];
         std::vector<std::vector<int32_t>> ple_rows(banks);
         if (ple_hist_) {
             for (uint32_t j = 0; j < banks; ++j) {
-                for (uint32_t t = 0; t < B; ++t) {
-                    const auto rows = ple_hist_->append(int32_t(tokens[j * B + t]));
-                    ple_rows[j].insert(ple_rows[j].end(), rows.begin(), rows.end());
+                for (uint32_t t = 0; t < rows[j]; ++t) {
+                    const auto r = ple_hist_->append(int32_t(tokens[at[j] + t]));
+                    ple_rows[j].insert(ple_rows[j].end(), r.begin(), r.end());
                 }
                 advise_ple_rows(ple_rows[j]);
             }
         }
-        if (bank_layer_[0].empty())
-            for (uint32_t j = 0; j < kBanks; ++j)
-                with_bank(int(j), [&] { for (int l = 0; l < layers_; ++l) bank_layer_[j].push_back(record_p_layer(l, B)); });
-        auto & ge = bank_exp_[banks];
-        if (ge.empty()) with_bank(-1, [&] { for (int l = 0; l + 1 < layers_; ++l) ge.push_back(record_p_exp(l, S)); });
+        std::vector<std::unique_ptr<Graph>> * gl[kBanks] = {};
+        for (uint32_t j = 0; j < banks; ++j) gl[j] = &bank_layers(j, rows[j]);
+        auto & ge = bank_experts(banks);
         for (int l = 0; l < layers_; ++l) {
             for (uint32_t j = 0; j < banks; ++j) {
-                const uint32_t in[4] = {tokens[j * B], pos0 + j * B, B, 0u};
+                const uint32_t in[4] = {tokens[at[j]], pos0 + at[j], rows[j], 0u};
                 std::memcpy(step_in_.mapped, in, sizeof(in));
                 if (l == 0) {
                     float * eout = static_cast<float *>(emb_in_.mapped);
-                    for (uint32_t t = 0; t < B; ++t)
-                        dequantize_host(embed_type_, emb_base + erb * tokens[j * B + t], eout + size_t(t) * hidden_, hidden_);
+                    for (uint32_t t = 0; t < rows[j]; ++t)
+                        dequantize_host(embed_type_, emb_base + erb * tokens[at[j] + t], eout + size_t(t) * hidden_, hidden_);
                 }
                 if (L_[size_t(l)].ple) dequant_ple_rows(ple_rows[j], static_cast<float *>(ple_in_.mapped));
                 const auto tg = stats_on_ ? clk::now() : clk::time_point{};
-                bank_layer_[j][size_t(l)]->run();
+                (*gl[j])[size_t(l)]->run();
                 if (stats_on_) {
                     const double ms = std::chrono::duration<double, std::milli>(clk::now() - tg).count();
                     t_gpu_ms_ += ms;
                     pf_layer_ms_ += ms;
                 }
             }
-            if (l + 1 < layers_) with_bank(-1, [&] { route_and_run_experts_p(L_[size_t(l)], S, *ge[size_t(l)]); });
+            if (l + 1 < layers_) with_bank(-1, [&] { route_and_run_experts_p(L_[size_t(l)], S, *ge[size_t(l)], {}, rows); });
         }
-        with_bank(-1, [&] { inject_prefill_feats(S, pos0); });
-        step_calls_ += S;
-        pf_tokens_ += S;
+        if (drafter_) {
+            const size_t slice_bytes = size_t(kBatch) * drafter_->features() * 4;
+            for (uint32_t j = 0; j < banks; ++j)
+                for (uint32_t off = 0; off < rows[j]; off += kBatch)
+                    drafter_->inject(feat_all_, kBatch, pos0 + at[j] + off, size_t(j * kPrefill + off) / kBatch * slice_bytes);
+        }
+        const uint32_t n = at[banks - 1] + rows[banks - 1];
+        step_calls_ += n;
+        pf_tokens_ += n;
     }
-    // kPrefill chunks the layer-major prefill takes at once from `full` whole chunks (1: the chunk-by-chunk path)
-    uint32_t banks_for(size_t full) const { return banked_prefill_ ? uint32_t(std::min<size_t>(kBanks, full)) : 1u; }
+    // the first chunks of kPrefill, then at most one of kPrefill128 and one of kPrefill64 tokens of t[0 .. n - 1] at pos,
+    // up to kBanks of them at a time layer-major (one: step_prefill_gemm); returns the tokens done
+    size_t prefill_chunks(const uint32_t * t, size_t n, uint32_t pos) {
+        std::vector<uint32_t> rows;
+        size_t left = n;
+        for (; left >= kPrefill; left -= kPrefill) rows.push_back(kPrefill);
+        for (uint32_t c : {kPrefill128, kPrefill64})
+            if (left >= c) { rows.push_back(c); left -= c; }
+        size_t done = 0;
+        for (size_t b = 0; b < rows.size();) {
+            const uint32_t nb = banked_prefill_ ? uint32_t(std::min<size_t>(kBanks, rows.size() - b)) : 1u;
+            if (nb > 1) step_prefill_banks(t + done, &rows[b], nb, pos + uint32_t(done));
+            else {
+                step_prefill_gemm(t + done, rows[b], pos + uint32_t(done));
+                inject_prefill_feats(rows[b], pos + uint32_t(done));
+            }
+            for (uint32_t k = 0; k < nb; ++k) done += rows[b + k];
+            b += nb;
+        }
+        return done;
+    }
 };
 }  // namespace
 
