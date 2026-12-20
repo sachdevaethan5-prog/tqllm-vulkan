@@ -16,11 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@v1.2.1
-        with:
-          version: 1.4.309.0
-          cache: true
+      - name: Install Vulkan SDK (LunarG official)
+        shell: pwsh
+        run: |
+          $sdkDir = "C:\VulkanSDK"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe" -OutFile "vulkan-sdk.exe"
+          .\vulkan-sdk.exe --root $sdkDir --accept-licenses --default-answer --confirm-command install
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan SDK install failed with $LASTEXITCODE" }
+          "VULKAN_SDK=$sdkDir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$sdkDir\Bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - name: MSVC environment
         shell: pwsh
@@ -28,7 +32,6 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV } }
-          "$env:VULKAN_SDK\Bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - name: Configure (Vulkan only, no CUDA)
         shell: pwsh
