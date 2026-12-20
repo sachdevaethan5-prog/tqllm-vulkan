@@ -521,9 +521,10 @@ public:
     // the prompt into the state from the longest kept prefix on, checkpoints at the end of its first and last turns, then
     // the first token
     void begin_prompt(const std::vector<uint32_t> & prompt) {
+        begin_t0_ = std::chrono::steady_clock::now();
         const size_t P = prompt.size();
         size_t i = resume_prompt(prompt);
-        if (stats_on_ && i) std::cerr << "q4vk: prompt " << P << " tokens, " << i << " reused\n";
+        const size_t reused = i;
         if (keep_prompt_) {
             const auto at = turn_ends(prompt);
             for (size_t c = 0; c < at.size(); ++c) {
@@ -582,6 +583,9 @@ public:
         }
         if (keep_prompt_) live_tokens_ = prompt;
         fed_ = 0;
+        if (stats_on_)
+            std::cerr << "q4vk: prompt " << P << " tokens, " << reused << " reused (" << resume_from_ << "), prefill "
+                      << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_t0_).count() << " ms\n";
     }
     bool spec_advance() override {
         if (out_.empty() || out_.size() >= count_ || (!ignore_eos_ && (out_.back() == eos_ || is_stop(out_.back())))) return false;
@@ -659,6 +663,10 @@ public:
     }
     const std::vector<uint32_t> & spec_tokens(int) const override { return out_; }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
+        if (stats_on_)
+            std::cerr << "q4vk: decode " << out_.size() << " tokens in "
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_start_).count() << " s, "
+                      << (steps_ > 0 ? steps_ - 1 : 0) << " rounds\n";
         if (stats) {
             stats[0] = steps_; stats[1] = drafted_; stats[2] = accepted_drafts_;
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - decode_start_).count());
@@ -954,6 +962,7 @@ private:
             }
         // the positions from `reused` on are rewritten: a checkpoint past them no longer matches the cache
         for (auto & c : checkpoints_) if (c.tokens.size() > reused) c.tokens.clear();
+        resume_from_ = !reused ? "none" : from < 0 ? "live" : from == 0 ? "first turn" : "last turn";
         live_tokens_.clear();
         if (!reused) { reset_state(); return 0; }
         if (from >= 0) checkpoints_[size_t(from)].restore->run();
@@ -1004,6 +1013,8 @@ private:
     std::array<PromptCheckpoint, 2> checkpoints_;  // after dev_: its graphs and buffers go first
     std::vector<uint32_t> live_tokens_;
     size_t fed_ = 0;  // out_ tokens already in live_tokens_
+    const char * resume_from_ = "none";
+    std::chrono::steady_clock::time_point begin_t0_;
     std::vector<std::unique_ptr<Graph>> graphs_, graphs_b8_, graphs_v8_, graphs_p16_;
     std::vector<std::unique_ptr<Graph>> graphs_p64_layer_, graphs_p64_exp_, graphs_p128_layer_, graphs_p128_exp_;
     std::vector<std::unique_ptr<Graph>> graphs_p256_layer_, graphs_p256_exp_;
