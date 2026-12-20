@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Quantize B rows of activations X[t][cols] to int8 per 32 columns for the packed-dot matmuls (matmul8x.comp):
+// q[t][cols / 4] holds 4 int8 a word, s[t * nb + b] the scale max|x| / 127 of block b and s[B * nb + t * nb + b] its
+// float sum. One invocation per (row, block).
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer S { float s[]; };
+layout(push_constant) uniform Push { uint cols, rows; } p;
+
+void main() {
+    const uint nb = p.cols / 32u;
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= nb * p.rows) return;
+    const uint t = gid / nb, b = gid - t * nb;
+    const uint base = t * (p.cols / 4u) + b * 8u;
+    vec4 v[8];
+    float m = 0.0, sum = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        v[i] = x4[base + i];
+        const vec4 a = abs(v[i]);
+        m = max(m, max(max(a.x, a.y), max(a.z, a.w)));
+        sum += v[i].x + v[i].y + v[i].z + v[i].w;
+    }
+    const float inv = m > 0.0 ? 1.0 / m : 0.0;
+    for (uint i = 0u; i < 8u; ++i) q[base + i] = packSnorm4x8(v[i] * inv);
+    s[gid] = m * (1.0 / 127.0);
+    s[nb * p.rows + gid] = sum;
+}

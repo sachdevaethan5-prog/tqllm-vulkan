@@ -1,0 +1,50 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+// Batched 8-token Q8_0 matmul Y[q][row] (+)= W[row] . X[q] for matrices with few rows (<= 2048), on activations
+// already quantized by q8act.comp. LX lanes of a subgroup walk one row's 32-column blocks (no LDS, no barriers), so
+// 260 rows still make 65 workgroups where matmul8q's 32-row tiles give 9. Xq / scales come from L0 / L2: every row
+// of the workgroup reads the same words.
+#include "common.glsl"
+#ifndef LX
+#define LX 32u
+#endif
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer XQ { uvec4 xq4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 4) readonly buffer S { float sd[]; };
+layout(push_constant) uniform Push { uint cols, rows, d_word, accumulate; } p;
+
+int dot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
+int dot16(uvec4 a, uvec4 b) { return dot4(a.x, b.x) + dot4(a.y, b.y) + dot4(a.z, b.z) + dot4(a.w, b.w); }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lx = tid % LX, ly = tid / LX;
+    const uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * (256u / LX) + ly;
+    const uint rsafe = min(row, p.rows - 1u);
+    const uint nb = p.cols / 32u;
+
+    float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (uint b = lx; b < nb; b += LX) {
+        const uint blk = rsafe * nb + b;
+        const uvec4 qw0 = w4[blk * 2u], qw1 = w4[blk * 2u + 1u];
+        const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
+        for (uint q = 0u; q < 8u; ++q) {
+            const uint xi = (q * nb + b) * 2u;
+            const int s = dot16(qw0, xq4[xi]) + dot16(qw1, xq4[xi + 1u]);
+            a[q] = fma(d * sd[q * nb + b], float(s), a[q]);
+        }
+    }
+    for (uint q = 0u; q < 8u; ++q)
+        for (uint m = 1u; m < LX; m <<= 1) a[q] += subgroupShuffleXor(a[q], m);
+    float v = a[0];
+    for (uint q = 1u; q < 8u; ++q) v = lx == q ? a[q] : v;
+    if (lx < 8u && row < p.rows) {
+        const uint idx = lx * p.rows + row;
+        y[idx] = p.accumulate != 0u ? y[idx] + v : v;
+    }
+}

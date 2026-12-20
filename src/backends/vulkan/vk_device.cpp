@@ -430,6 +430,8 @@ std::vector<uint64_t> Device::timestamps(uint32_t count) {
 }
 
 Graph::Graph(Device & d) : d_(d) {
+    static std::atomic<uint64_t> next_id{1};
+    id_ = next_id++;
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = d_.cmd_pool_; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
     check(vkAllocateCommandBuffers(d_.device_, &cai, &cmd_), "vkAllocateCommandBuffers");
@@ -496,6 +498,7 @@ void Graph::barrier() {
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     dirty_ = false;
+    ++barriers_;
 }
 void Graph::copy(const Buffer & src, size_t so, const Buffer & dst, size_t dst_off, size_t bytes) {
     if (dirty_) barrier();

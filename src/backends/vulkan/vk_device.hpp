@@ -3,6 +3,7 @@
 // built from SPIR-V compiled at build time (shaders/*.comp), and recorded command sequences ("graphs") that are
 // submitted again and again (a decode step reads its position from a host-written buffer, so it is recorded once).
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -65,6 +66,8 @@ public:
     void submit_fenced();
     void wait();
     size_t dispatches() const { return dispatches_; }
+    size_t barriers() const { return barriers_; }  // barriers recorded so far
+    uint64_t id() const { return id_; }            // unique per graph in the process
     // profiling: a timestamp after each of the first 1023 dispatches (each then waits for the one before it);
     // stamps() names the dispatch each timestamp closes
     void profile() { profile_ = true; timestamp(0); }
@@ -77,7 +80,8 @@ private:
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> pools_;
     uint32_t pool_left_ = 0;
-    size_t dispatches_ = 0;
+    size_t dispatches_ = 0, barriers_ = 0;
+    uint64_t id_ = 0;
     bool open_ = true, dirty_ = false, profile_ = false, pending_ = false;
     VkFence fence_ = VK_NULL_HANDLE;
     std::vector<std::string> stamps_;
