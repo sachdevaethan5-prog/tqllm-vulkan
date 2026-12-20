@@ -585,7 +585,14 @@ public:
         fed_ = 0;
         if (stats_on_)
             std::cerr << "q4vk: prompt " << P << " tokens, " << reused << " reused (" << resume_from_ << "), prefill "
-                      << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_t0_).count() << " ms\n";
+                      << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_t0_).count() << " ms";
+        if (stats_on_ && pf_tokens_) {
+            std::cerr << " (batched " << pf_tokens_ << " tok: layers " << pf_layer_ms_ << " ms, expert upload " << pf_upload_ms_
+                      << " ms for " << (pf_bytes_ >> 20) << " MiB, expert passes " << pf_exp_ms_ << " ms in " << pf_passes_ << ")";
+            pf_layer_ms_ = pf_upload_ms_ = pf_exp_ms_ = 0;
+            pf_bytes_ = pf_passes_ = pf_tokens_ = 0;
+        }
+        if (stats_on_) std::cerr << "\n";
     }
     bool spec_advance() override {
         if (out_.empty() || out_.size() >= count_ || (!ignore_eos_ && (out_.back() == eos_ || is_stop(out_.back())))) return false;
@@ -901,6 +908,8 @@ private:
     uint64_t steps_ = 0, drafted_ = 0, accepted_drafts_ = 0, draft_rounds_ = 0;
     uint64_t prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0;
     bool stats_on_ = false;
+    double pf_layer_ms_ = 0, pf_upload_ms_ = 0, pf_exp_ms_ = 0;  // batched prefill: layer graphs, expert uploads, expert passes
+    size_t pf_bytes_ = 0, pf_passes_ = 0, pf_tokens_ = 0;
     double t_ple_ms_ = 0, t_gpu_ms_ = 0, t_route_ms_ = 0, t_draft_ms_ = 0, t_inj_ms_ = 0, t_commit_ms_ = 0;
     std::chrono::steady_clock::time_point decode_start_;
     std::vector<uint32_t> stop_ids_;
@@ -1430,7 +1439,15 @@ private:
                 L.stamp[size_t(s)] = clock_;
                 if (is_tail) tail_slots.push_back(s);
             }
-            if (!copies.empty()) dev_.upload_batch(L.pool, copies, false);
+            if (!copies.empty()) {
+                // profile: wait for the copy, so the upload and the expert compute time apart
+                const auto tu0 = stats_on_ ? clk::now() : clk::time_point{};
+                dev_.upload_batch(L.pool, copies, stats_on_);
+                if (stats_on_) {
+                    pf_upload_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tu0).count();
+                    for (const auto & c : copies) pf_bytes_ += c.bytes;
+                }
+            }
             struct Grp { int slot; uint32_t cnt; uint32_t tok[16]; uint32_t asg[16]; };
             std::vector<Grp> gs;
             gs.reserve(exps.size() + 32);
@@ -1470,7 +1487,12 @@ private:
             if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(tg0 - tp0).count();
             exp_graph.run();
             if (on_run) on_run(exp_graph);
-            if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg0).count();
+            if (stats_on_) {
+                const double ms = std::chrono::duration<double, std::milli>(clk::now() - tg0).count();
+                t_gpu_ms_ += ms;
+                pf_exp_ms_ += ms;
+                ++pf_passes_;
+            }
             if (is_tail && pass1_clock > 0) {
                 for (int s : tail_slots) L.stamp[size_t(s)] = pass1_clock - 1;
             }
@@ -2177,10 +2199,15 @@ private:
             }
             const auto tg = stats_on_ ? clk::now() : clk::time_point{};
             gl[size_t(l)]->run();
-            if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();
+            if (stats_on_) {
+                const double ms = std::chrono::duration<double, std::milli>(clk::now() - tg).count();
+                t_gpu_ms_ += ms;
+                pf_layer_ms_ += ms;
+            }
             if (l + 1 < layers_) route_and_run_experts_p(L_[size_t(l)], B, *ge[size_t(l)]);
         }
         step_calls_ += B;
+        pf_tokens_ += B;
     }
 };
 }  // namespace
