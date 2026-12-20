@@ -108,6 +108,8 @@ struct Layer {
     size_t slot_bytes = 0;
     int slots = 0;
     Buffer pool, table, grp_table, weights;  // table: 24 slot bases; grp_table: 3 x 64 x 20 batch groups; weights: 8 x 16
+    Buffer weights_all;                      // kBanks x kPrefill rows: weights is bank 0 (layer-major prefill)
+    std::array<Buffer, 4> weights_b;
     std::vector<int> slot_of, expert_in;
     std::vector<uint64_t> stamp;
     std::vector<uint32_t> freq;
@@ -249,21 +251,35 @@ public:
             }
             L.table = dev_.host_buffer(24 * 4);
             L.grp_table = dev_.host_buffer(3 * kMaxGroups * 36 * 4);
-            L.weights = dev_.host_buffer(size_t(kPrefill) * 16 * 4);
+            L.weights_all = dev_.host_buffer(size_t(kBanks) * kPrefill * 16 * 4);
+            for (size_t j = 0; j < kBanks; ++j)
+                L.weights_b[j] = vk::Device::view(L.weights_all, j * kPrefill * 16 * 4, size_t(kPrefill) * 16 * 4);
+            L.weights = L.weights_b[0];
             if (l == ple_layer) ple_layer_init(L, p);
         }
         // activations (sized for up to kPrefill = 64 tokens in prefill, kBatch = 8 for logits / verify)
         auto act = [&](size_t n) { return dev_.device_buffer(n * 4); };
         const size_t B = kPrefill, BV = kBatch;
-        res_ = act(B * HC); nrm_ = act(B * HC); hy_ = act(B * size_t(low_ + hc_)); hl_in_ = act(B * size_t(low_));
-        hl_ = act(B * HC); mix_ = act(B * H); blk_ = act(B * H);
+        // what a layer hands to its experts and to the next layer holds kBanks chunks of kPrefill tokens: the layer-major
+        // prefill (step_prefill_banks) runs a layer over all of them before its experts; every other path uses bank 0
+        auto banked = [&](Buffer & all, std::array<Buffer, kBanks> & bank, size_t floats, bool host) {
+            all = host ? dev_.host_buffer(kBanks * floats * 4) : act(kBanks * floats);
+            for (size_t j = 0; j < kBanks; ++j) bank[j] = vk::Device::view(all, j * floats * 4, floats * 4);
+            return bank[0];
+        };
+        std::array<Buffer, kBanks> eg_b, eu_b;
+        res_ = banked(res_all_, res_b_, B * HC, false); mix_ = banked(mix_all_, mix_b_, B * H, false);
+        sd_ = banked(sd_all_, sd_b_, B * H, false); ey_ = banked(ey_all_, ey_b_, B * size_t(8) * H, false);
+        eg_ = banked(eg_all_, eg_b, B * size_t(8) * eff_, false); eu_ = banked(eu_all_, eu_b, B * size_t(8) * eff_, false);
+        rlog_ = banked(rlog_all_, rlog_b_, B * size_t(experts_ + 1), true);
+        nrm_ = act(B * HC); hy_ = act(B * size_t(low_ + hc_)); hl_in_ = act(B * size_t(low_));
+        hl_ = act(B * HC); blk_ = act(B * H);
         qg_ = act(B * size_t(2 * heads_ * hd_)); kb_ = act(B * size_t(kv_heads_ * hd_));
         vb_ = act(B * size_t(kv_heads_ * hd_)); ao_ = act(B * size_t(heads_ * hd_));
         qkvz_ = act(B * (width_ + size_t(vh_ * dv_))); qkv_b_ = act(B * width_); z_b_ = act(B * size_t(vh_ * dv_));
         filt_ = act(B * width_); ba_ = act(B * size_t(2 * vh_));
         beta_b_ = act(B * size_t(vh_)); alpha_b_ = act(B * size_t(vh_)); go_ = act(B * size_t(vh_ * dv_));
-        sg_ = act(B * size_t(sff_)); su_ = act(B * size_t(sff_)); sd_ = act(B * H);
-        eg_ = act(B * size_t(8) * eff_); eu_ = act(B * size_t(8) * eff_); ey_ = act(B * size_t(8) * H);
+        sg_ = act(B * size_t(sff_)); su_ = act(B * size_t(sff_));
         logits_ = act(BV * vocab_);
         parts_ = (vocab_ + kSpan - 1) / kSpan;
         pv_ = act(BV * parts_); pi_ = act(BV * parts_);
@@ -278,7 +294,6 @@ public:
         part_ = act(size_t(heads_) * chunks_ * (2 + hd_));
         result_ = dev_.host_buffer(BV * 4);
         step_in_ = dev_.host_buffer(16);
-        rlog_ = dev_.host_buffer(B * size_t(experts_ + 1) * 4);
         emb_in_ = dev_.host_buffer(B * size_t(H) * 4);
         if (ple_layer >= 0) {
             ple_in_ = dev_.host_buffer(B * size_t(cfg_.ple_dim) * cfg_.ple.offsets.size() * 4);
@@ -305,7 +320,7 @@ public:
         if (!draft_path.empty()) {
             drafter_ = std::make_unique<vk::VkDflash2>(dev_, draft_path, H, vocab_, eps_);
             drafter_->set_tau(0.35f);
-            feat_ = dev_.device_buffer(B * size_t(drafter_->features()) * 4);
+            feat_ = banked(feat_all_, feat_b_, B * size_t(drafter_->features()), false);
         }
         plan_slots();
         warm_host_tables();
@@ -401,6 +416,11 @@ public:
         if (pos == 0 && !tokens.empty()) { reset_state(); }
         const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
         while (i + kPrefill <= tokens.size()) {
+            if (const uint32_t banks = banks_for((tokens.size() - i) / kPrefill); banks > 1) {
+                step_prefill_banks(&tokens[i], banks, pos + uint32_t(i));
+                i += size_t(banks) * kPrefill;
+                continue;
+            }
             step_prefill_gemm(&tokens[i], kPrefill, pos + uint32_t(i));
             inject_prefill_feats(kPrefill, pos + uint32_t(i));
             i += kPrefill;
@@ -538,6 +558,11 @@ public:
         if (sp_.temperature <= 0.f) {
             const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
             while (P - i > kPrefill) {
+                if (const uint32_t banks = banks_for((P - i - 1) / kPrefill); banks > 1) {
+                    step_prefill_banks(&prompt[i], banks, uint32_t(i));
+                    i += size_t(banks) * kPrefill;
+                    continue;
+                }
                 step_prefill_gemm(&prompt[i], kPrefill, uint32_t(i));
                 inject_prefill_feats(kPrefill, uint32_t(i));
                 i += kPrefill;
@@ -895,7 +920,10 @@ private:
     static constexpr uint32_t kPrefill64 = 64;
     static constexpr uint32_t kPrefill128 = 128;
     static constexpr uint32_t kPrefill = 256;
-    static constexpr uint32_t kMaxGroups = 384;
+    static constexpr uint32_t kMaxGroups = 1024;  // expert groups (<= 16 assignments) of one pass: the table's capacity
+    static constexpr uint32_t kBanks = 4;          // layer-major prefill: up to kBanks x kPrefill tokens per layer pass
+    // the groups one expert pass of B tokens can need: B * 8 / 16 full groups plus one partial group per expert of the pass
+    static uint32_t group_cap(uint32_t B) { return B > kPrefill ? kMaxGroups : 384u; }
     static constexpr uint32_t kQsaHeads = 4, kQsaDim = 128, kQsaRing = 512;  // ring > kPrefill + ratio: a batch's blocks
     SamplingParams sp_;
     std::mt19937_64 rng_{0};
@@ -1016,6 +1044,12 @@ private:
     // stores the split pair has its rows stacked at load (qwen4exp_stacked_source), as the CUDA and Metal paths read either
     std::map<std::string, MergedSplit> stacked_;
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
+    // layer-major prefill: the banked buffers (all kBanks chunks) and their per-chunk views; graphs per bank and per size
+    Buffer res_all_, mix_all_, sd_all_, ey_all_, eg_all_, eu_all_, rlog_all_, feat_all_;
+    std::array<Buffer, 4> res_b_, mix_b_, sd_b_, ey_b_, rlog_b_, feat_b_;
+    std::array<std::vector<std::unique_ptr<Graph>>, 4> bank_layer_;
+    std::map<uint32_t, std::vector<std::unique_ptr<Graph>>> bank_exp_;
+    bool banked_prefill_ = !debug_on("prefill_256");
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
     bool keep_prompt_ = true;
@@ -1466,7 +1500,7 @@ private:
             }
             uint32_t * gt = static_cast<uint32_t *>(L.grp_table.mapped);
             const uint32_t ng = uint32_t(gs.size());
-            if (ng > kMaxGroups) throw std::runtime_error("qwen4exp prefill: expert groups exceeded kMaxGroups");
+            if (ng > group_cap(B)) throw std::runtime_error("qwen4exp prefill: expert groups exceeded the pass's capacity");
             for (int i = 0; i < 3; ++i) {
                 const auto & pt = L.part[i];
                 const bool w32 = pt.type == GGML_Q4_K || pt.type == GGML_Q5_K;
@@ -2156,13 +2190,13 @@ private:
         if (stamp) g->profile();
         const uint32_t H = uint32_t(hidden_);
         Layer & L = L_[size_t(l)];
-        experts_batch(*g, L, 0, mix_, eg_, H, B, kMaxGroups); g->parallel();
-        experts_batch(*g, L, 1, mix_, eu_, H, B, kMaxGroups);
+        experts_batch(*g, L, 0, mix_, eg_, H, B, group_cap(B)); g->parallel();
+        experts_batch(*g, L, 1, mix_, eu_, H, B, group_cap(B));
         g->barrier();
         const uint32_t n = uint32_t(B * 8 * eff_);
         g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, (n + 63) / 64);
         g->barrier();
-        experts_batch(*g, L, 2, eg_, ey_, uint32_t(eff_), B, kMaxGroups);
+        experts_batch(*g, L, 2, eg_, ey_, uint32_t(eff_), B, group_cap(B));
         g->finish();
         return g;
     }
@@ -2214,6 +2248,75 @@ private:
         step_calls_ += B;
         pf_tokens_ += B;
     }
+    // f() with bank j's buffers in the members (j < 0: all banks, as the expert passes and the drafter's features take them)
+    template <class F> void with_bank(int j, F && f) {
+        const Buffer res = res_, mix = mix_, sd = sd_, ey = ey_, eg = eg_, eu = eu_, rlog = rlog_, feat = feat_;
+        std::vector<Buffer> w(L_.size());
+        for (size_t l = 0; l < L_.size(); ++l) {
+            w[l] = L_[l].weights;
+            L_[l].weights = j < 0 ? L_[l].weights_all : L_[l].weights_b[size_t(j)];
+        }
+        if (j < 0) { mix_ = mix_all_; ey_ = ey_all_; eg_ = eg_all_; eu_ = eu_all_; rlog_ = rlog_all_; if (drafter_) feat_ = feat_all_; }
+        else {
+            res_ = res_b_[size_t(j)]; mix_ = mix_b_[size_t(j)]; sd_ = sd_b_[size_t(j)]; ey_ = ey_b_[size_t(j)]; rlog_ = rlog_b_[size_t(j)];
+            if (drafter_) feat_ = feat_b_[size_t(j)];
+        }
+        auto restore = [&] {
+            res_ = res; mix_ = mix; sd_ = sd; ey_ = ey; eg_ = eg; eu_ = eu; rlog_ = rlog; feat_ = feat;
+            for (size_t l = 0; l < L_.size(); ++l) L_[l].weights = w[l];
+        };
+        try { f(); } catch (...) { restore(); throw; }
+        restore();
+    }
+    // banks x kPrefill prompt tokens at pos0, layer by layer: each layer runs over every bank, then its experts once over all
+    // of them, so a missed expert is uploaded once per layer for the lot instead of once per kPrefill tokens. The same
+    // kernels on the same rows as step_prefill_gemm, only the expert passes group the rows of several banks.
+    void step_prefill_banks(const uint32_t * tokens, uint32_t banks, uint32_t pos0) {
+        using clk = std::chrono::steady_clock;
+        const uint32_t B = kPrefill, S = banks * B;
+        const char * emb_base = map_.tensor("token_embd.weight").data;
+        const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
+        std::vector<std::vector<int32_t>> ple_rows(banks);
+        if (ple_hist_) {
+            for (uint32_t j = 0; j < banks; ++j) {
+                for (uint32_t t = 0; t < B; ++t) {
+                    const auto rows = ple_hist_->append(int32_t(tokens[j * B + t]));
+                    ple_rows[j].insert(ple_rows[j].end(), rows.begin(), rows.end());
+                }
+                advise_ple_rows(ple_rows[j]);
+            }
+        }
+        if (bank_layer_[0].empty())
+            for (uint32_t j = 0; j < kBanks; ++j)
+                with_bank(int(j), [&] { for (int l = 0; l < layers_; ++l) bank_layer_[j].push_back(record_p_layer(l, B)); });
+        auto & ge = bank_exp_[banks];
+        if (ge.empty()) with_bank(-1, [&] { for (int l = 0; l + 1 < layers_; ++l) ge.push_back(record_p_exp(l, S)); });
+        for (int l = 0; l < layers_; ++l) {
+            for (uint32_t j = 0; j < banks; ++j) {
+                const uint32_t in[4] = {tokens[j * B], pos0 + j * B, B, 0u};
+                std::memcpy(step_in_.mapped, in, sizeof(in));
+                if (l == 0) {
+                    float * eout = static_cast<float *>(emb_in_.mapped);
+                    for (uint32_t t = 0; t < B; ++t)
+                        dequantize_host(embed_type_, emb_base + erb * tokens[j * B + t], eout + size_t(t) * hidden_, hidden_);
+                }
+                if (L_[size_t(l)].ple) dequant_ple_rows(ple_rows[j], static_cast<float *>(ple_in_.mapped));
+                const auto tg = stats_on_ ? clk::now() : clk::time_point{};
+                bank_layer_[j][size_t(l)]->run();
+                if (stats_on_) {
+                    const double ms = std::chrono::duration<double, std::milli>(clk::now() - tg).count();
+                    t_gpu_ms_ += ms;
+                    pf_layer_ms_ += ms;
+                }
+            }
+            if (l + 1 < layers_) with_bank(-1, [&] { route_and_run_experts_p(L_[size_t(l)], S, *ge[size_t(l)]); });
+        }
+        with_bank(-1, [&] { inject_prefill_feats(S, pos0); });
+        step_calls_ += S;
+        pf_tokens_ += S;
+    }
+    // kPrefill chunks the layer-major prefill takes at once from `full` whole chunks (1: the chunk-by-chunk path)
+    uint32_t banks_for(size_t full) const { return banked_prefill_ ? uint32_t(std::min<size_t>(kBanks, full)) : 1u; }
 };
 }  // namespace
 

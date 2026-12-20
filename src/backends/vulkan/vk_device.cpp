@@ -184,7 +184,17 @@ Buffer Device::host_buffer(size_t bytes) {
     return make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
 }
+Buffer Device::view(const Buffer & b, size_t offset, size_t bytes) {
+    if (offset + bytes > b.bytes) throw std::out_of_range("Vulkan view past the buffer");
+    Buffer v = b;
+    v.base = b.base + offset;
+    v.bytes = bytes;
+    v.mapped = b.mapped ? static_cast<char *>(b.mapped) + offset : nullptr;
+    v.view = true;
+    return v;
+}
 void Device::release(Buffer & b) {
+    if (b.view) { b = Buffer{}; return; }
     if (!b.buffer) return;
     for (size_t i = 0; i < live_.size(); ++i)
         if (live_[i].buffer == b.buffer) { live_.erase(live_.begin() + long(i)); break; }
@@ -231,7 +241,7 @@ void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t 
         const size_t n = std::min(kStaging, bytes - done);
         std::memcpy(staging_.mapped, p + done, n);
         VkCommandBuffer cmd = begin_once();
-        VkBufferCopy c{0, offset + done, n};
+        VkBufferCopy c{0, dst.base + offset + done, n};
         vkCmdCopyBuffer(cmd, staging_.buffer, dst.buffer, 1, &c);
         end_once(cmd);
         done += n;
@@ -292,7 +302,7 @@ void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, b
         }
         if (pos + op.bytes > kStaging) flush(true);
         std::memcpy(st + pos, op.src, op.bytes);
-        regions.push_back(VkBufferCopy{pos, op.dst_offset, op.bytes});
+        regions.push_back(VkBufferCopy{pos, dst.base + op.dst_offset, op.bytes});
         pos += op.bytes;
     }
     flush(wait);
@@ -309,7 +319,7 @@ void Device::download(const Buffer & src, size_t offset, void * dst, size_t byte
     for (size_t done = 0; done < bytes;) {
         const size_t n = std::min(kStaging, bytes - done);
         VkCommandBuffer cmd = begin_once();
-        VkBufferCopy c{offset + done, 0, n};
+        VkBufferCopy c{src.base + offset + done, 0, n};
         vkCmdCopyBuffer(cmd, src.buffer, staging_.buffer, 1, &c);
         end_once(cmd);
         std::memcpy(p + done, staging_.mapped, n);
@@ -319,7 +329,7 @@ void Device::download(const Buffer & src, size_t offset, void * dst, size_t byte
 void Device::fill_zero(const Buffer & dst) {
     if (dst.mapped) { std::memset(dst.mapped, 0, dst.bytes); return; }
     VkCommandBuffer cmd = begin_once();
-    vkCmdFillBuffer(cmd, dst.buffer, 0, VK_WHOLE_SIZE, 0);
+    vkCmdFillBuffer(cmd, dst.buffer, dst.base, dst.view ? dst.bytes : VK_WHOLE_SIZE, 0);
     end_once(cmd);
 }
 
@@ -433,7 +443,7 @@ void Graph::barrier() {
 }
 void Graph::copy(const Buffer & src, size_t so, const Buffer & dst, size_t dst_off, size_t bytes) {
     if (dirty_) barrier();
-    VkBufferCopy c{so, dst_off, bytes};
+    VkBufferCopy c{src.base + so, dst.base + dst_off, bytes};
     vkCmdCopyBuffer(cmd_, src.buffer, dst.buffer, 1, &c);
     dirty_ = true;
 }

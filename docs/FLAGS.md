@@ -200,6 +200,7 @@ Generated from `config/debug_keys.yaml`.
 | `pf_cache_mb` | N | qwen4 MLX: buffer cache limit in MB while serving, default 3072 (A/B) |
 | `prefill` |  | progress |
 | `prefill_path` | old | Qwen3.5: the previous prefill weight path (A/B) |
+| `prefill_256` |  | Vulkan Qwen4: prefill chunk by chunk (256 tokens through every layer) instead of layer-major over up to 1024 tokens (A/B, same results) |
 | `profile` |  | spec round phases |
 | `profile_decode` | 1 | with profile_req: the capture covers that request's decode instead of its prefill |
 | `profile_req` | N | cudaProfilerStart at the N-th request's prefill, stop after it (nsys --capture-range=cudaProfilerApi); also times the first LM-head use |

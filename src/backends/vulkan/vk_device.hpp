@@ -17,7 +17,9 @@ struct Buffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     size_t bytes = 0;
-    void * mapped = nullptr;  // host-visible buffers only
+    void * mapped = nullptr;  // host-visible buffers only (a view: its first byte)
+    size_t base = 0;          // a view (Device::view): its first byte in `buffer`, `bytes` long; release() frees nothing
+    bool view = false;
 };
 
 struct Pipeline {
@@ -34,8 +36,8 @@ struct Pipeline {
 struct Arg {
     const Buffer * b;
     size_t offset = 0, bytes = 0;  // bytes 0: to the end of the buffer
-    Arg(const Buffer & buf) : b(&buf) {}
-    Arg(const Buffer & buf, size_t off, size_t n) : b(&buf), offset(off), bytes(n) {}
+    Arg(const Buffer & buf) : b(&buf), offset(buf.base), bytes(buf.view ? buf.bytes : 0) {}
+    Arg(const Buffer & buf, size_t off, size_t n) : b(&buf), offset(buf.base + off), bytes(n || !buf.view ? n : buf.bytes - off) {}
 };
 
 class Device;
@@ -90,6 +92,8 @@ public:
     Buffer device_buffer(size_t bytes);               // device-local storage buffer
     Buffer host_buffer(size_t bytes);                 // host-visible, coherent, mapped (readback / per-step inputs)
     void release(Buffer & b);
+    // bytes [offset, offset + bytes) of b as a buffer of its own (binds, copies and uploads at that offset); b owns the memory
+    static Buffer view(const Buffer & b, size_t offset, size_t bytes);
     void upload(const Buffer & dst, size_t offset, const void * src, size_t bytes);  // chunked through a staging buffer
     struct CopyOp { size_t dst_offset; const void * src; size_t bytes; };
     // copy all regions into staging and issue one batched transfer + compute barrier (async when wait=false; drains before next use)

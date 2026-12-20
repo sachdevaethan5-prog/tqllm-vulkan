@@ -302,6 +302,9 @@ keys:
   - name: prefill_path
     value: "old"
     doc: "Qwen3.5: the previous prefill weight path (A/B)"
+  - name: prefill_256
+    value: ""
+    doc: "Vulkan Qwen4: prefill chunk by chunk (256 tokens through every layer) instead of layer-major over up to 1024 tokens (A/B, same results)"
   - name: profile
     value: ""
     doc: "spec round phases"
