@@ -37,6 +37,10 @@ layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate, x_s
 shared uint s_xo[16];
 shared uint s_yo[16];
 shared vec4 sx[16][64];
+#if FMT == 123
+shared float skv[16];  // IQ4_XS non-linear values
+#define IQ4V(q, sh) vec4(skv[((q) >> (sh)) & 15u], skv[((q) >> ((sh) + 8u)) & 15u], skv[((q) >> ((sh) + 16u)) & 15u], skv[((q) >> ((sh) + 24u)) & 15u])
+#endif
 
 float iq_ms(uint ubyte, uint sg, uint bit) {
     return uintBitsToFloat(floatBitsToUint(float(ubyte)) | (((sg >> bit) & 1u) << 31u));
@@ -74,6 +78,9 @@ void main() {
         s_xo[tid] = grp[goff + 2u + tid] * xs4;
         s_yo[tid] = grp[goff + 18u + tid];
     }
+#if FMT == 123
+    if (tid < 16u) skv[tid] = float(int(iqt[IQT_KV4 + tid]));
+#endif
     barrier();
 
     const uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * uint(BM_ROWS) + ly;
@@ -271,6 +278,27 @@ void main() {
                 const vec4 v3 = vec4(iq_s8(w11 & 0xffu), iq_s8((w11 >> 8) & 0xffu), iq_s8((w11 >> 16) & 0xffu), iq_s8(w11 >> 24)) + d1;
                 const uint c0 = ib * 8u + hf * 4u;
                 ACC_TILE(c0, c0 + 2u, dl);
+            }
+        }
+#elif FMT == 123
+        // IQ4_XS: 4 qs bytes a load (8 weights), values from the LDS table; sub-block ib: low nibbles of qs[16 ib + 0..15]
+        // are columns 32 ib + 0..15, high nibbles 32 ib + 16..31
+        const uint bb = base + b * 68u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        const uint sh = iq_u16(bb, 2u), slw = iq_u32(bb, 4u);
+        for (uint s = 0u; s < SUBS_PER_LANE; ++s) {
+            const uint ib = SUBS_PER_LANE * lx + s;
+            const float dl = d * float(int(((slw >> (4u * ib)) & 15u) | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
+            const uint q0 = iq_u32(bb, 8u + 16u * ib), q1 = iq_u32(bb, 12u + 16u * ib);
+            const uint q2 = iq_u32(bb, 16u + 16u * ib), q3 = iq_u32(bb, 20u + 16u * ib);
+            const uint c0 = ib * 8u;
+            {
+                const vec4 v0 = IQ4V(q0, 0u), v1 = IQ4V(q1, 0u), v2 = IQ4V(q0, 4u), v3 = IQ4V(q1, 4u);
+                ACC_TILE(c0, c0 + 4u, dl);
+            }
+            {
+                const vec4 v0 = IQ4V(q2, 0u), v1 = IQ4V(q3, 0u), v2 = IQ4V(q2, 4u), v3 = IQ4V(q3, 4u);
+                ACC_TILE(c0 + 2u, c0 + 6u, dl);
             }
         }
 #else
