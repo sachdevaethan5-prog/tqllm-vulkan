@@ -1,6 +1,7 @@
 #include "vk_device.hpp"
 #include "vk_shaders.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -12,6 +13,17 @@ void check(VkResult r, const char * what) {
 }
 
 namespace {
+// Wait for a fence by polling it for up to 5 ms before blocking. A decode step waits on one fence per layer (41 a
+// step for Qwen4); a blocking vkWaitForFences on the Windows AMD driver wakes the thread late, ~0.8 ms a wait on an
+// RX 6600 against 64 ms of GPU work in an 8-row verify pass.
+VkResult wait_fence(VkDevice device, VkFence fence) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    for (;;) {
+        const VkResult r = vkGetFenceStatus(device, fence);
+        if (r != VK_NOT_READY) return r;
+        if (std::chrono::steady_clock::now() > until) return vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+}
 constexpr size_t kStaging = size_t(64) << 20;
 constexpr uint32_t kSetsPerPool = 1024;
 constexpr uint32_t kQueries = 1024;
@@ -202,7 +214,7 @@ void Device::submit(VkCommandBuffer cmd, bool wait) {
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
     if (!wait) { check(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit"); return; }
     check(vkQueueSubmit(queue_, 1, &si, fence_), "vkQueueSubmit");
-    check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    check(wait_fence(device_, fence_), "vkWaitForFences");
     check(vkResetFences(device_, 1, &fence_), "vkResetFences");
 }
 
@@ -210,7 +222,7 @@ void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t 
     if (offset + bytes > dst.bytes) throw std::out_of_range("Vulkan upload past the buffer");
     if (dst.mapped) { std::memcpy(static_cast<char *>(dst.mapped) + offset, src, bytes); return; }
     if (batch_pending_) {
-        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
         check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
         batch_pending_ = false;
     }
@@ -235,7 +247,7 @@ void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, b
         return;
     }
     if (batch_pending_) {
-        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
         check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
         batch_pending_ = false;
     }
@@ -264,7 +276,7 @@ void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, b
         check(vkQueueSubmit(queue_, 1, &si, batch_fence_), "vkQueueSubmit(batch)");
         batch_pending_ = true;
         if (sync) {
-            check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+            check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
             check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
             batch_pending_ = false;
         }
@@ -289,7 +301,7 @@ void Device::download(const Buffer & src, size_t offset, void * dst, size_t byte
     if (offset + bytes > src.bytes) throw std::out_of_range("Vulkan download past the buffer");
     if (src.mapped) { std::memcpy(dst, static_cast<const char *>(src.mapped) + offset, bytes); return; }
     if (batch_pending_) {
-        check(vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences(batch)");
+        check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
         check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
         batch_pending_ = false;
     }
@@ -361,7 +373,7 @@ Graph::Graph(Device & d) : d_(d) {
     vkCmdResetQueryPool(cmd_, d_.queries_, 0, kQueries);
 }
 Graph::~Graph() {
-    if (fence_) { if (pending_) vkWaitForFences(d_.device_, 1, &fence_, VK_TRUE, UINT64_MAX); vkDestroyFence(d_.device_, fence_, nullptr); }
+    if (fence_) { if (pending_) wait_fence(d_.device_, fence_); vkDestroyFence(d_.device_, fence_, nullptr); }
     for (auto p : pools_) vkDestroyDescriptorPool(d_.device_, p, nullptr);
     vkFreeCommandBuffers(d_.device_, d_.cmd_pool_, 1, &cmd_);
 }
@@ -456,7 +468,7 @@ void Graph::submit_fenced() {
 }
 void Graph::wait() {
     if (!pending_) return;
-    check(vkWaitForFences(d_.device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    check(wait_fence(d_.device_, fence_), "vkWaitForFences");
     check(vkResetFences(d_.device_, 1, &fence_), "vkResetFences");
     pending_ = false;
 }
