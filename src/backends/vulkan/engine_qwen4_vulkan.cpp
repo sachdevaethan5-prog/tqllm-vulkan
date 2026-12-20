@@ -558,8 +558,8 @@ public:
         dec_cpu0_ = {t_cpu_ms_, double(cpu_pairs_)};
         steps_ = 1;
     }
-    // the prompt into the state from the longest kept prefix on, checkpoints at the end of its first and last turns, then
-    // the first token
+    // the prompt into the state from the longest kept prefix on, kept prefixes at its turn ends (turn_ends), then the first
+    // token
     void begin_prompt(const std::vector<uint32_t> & prompt) {
         begin_t0_ = std::chrono::steady_clock::now();
         const size_t P = prompt.size();
@@ -567,10 +567,10 @@ public:
         const size_t reused = i;
         if (keep_prompt_) {
             const auto at = turn_ends(prompt);
-            for (size_t c = 0; c < at.size(); ++c) {
-                if (at[c] <= i || at[c] >= P || (c && at[c] == at[0])) continue;
-                prefill_impl(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + at[c]), uint32_t(i));
-                i = at[c];
+            for (const size_t end : at) {
+                if (end <= i || end >= P) continue;
+                prefill_impl(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + ptrdiff_t(end)), uint32_t(i));
+                i = end;
                 save_prefix(prompt, i);
             }
         }
@@ -1037,14 +1037,19 @@ private:
         prefix_rows(e.tokens.size(), [&](const Buffer & b, size_t bytes) { dev_.upload(b, 0, e.rows.data() + at, bytes); at += bytes; });
         e.used = ++prefix_clock_;
     }
-    // the positions after the prompt's first and last end-of-turn tokens (0: none)
-    std::array<size_t, 2> turn_ends(const std::vector<uint32_t> & prompt) const {
-        std::array<size_t, 2> at{0, 0};
+    // where the prompt keeps prefixes, in order: after its first end-of-turn token, after the first one at least kPrefill
+    // tokens in (the system prompt when a short turn comes before it) and after its last
+    std::vector<size_t> turn_ends(const std::vector<uint32_t> & prompt) const {
+        size_t first = 0, sys = 0, last = 0;
         for (size_t i = 0; i + 1 < prompt.size(); ++i)
             if (prompt[i] == eos_ || is_stop(prompt[i])) {
-                if (!at[0]) at[0] = i + 1;
-                at[1] = i + 1;
+                if (!first) first = i + 1;
+                if (!sys && i + 1 >= kPrefill) sys = i + 1;
+                last = i + 1;
             }
+        std::vector<size_t> at;
+        for (size_t e : {first, sys, last})
+            if (e && (at.empty() || e > at.back())) at.push_back(e);
         return at;
     }
     // the state for prompt[0, reused): the live tokens when the prompt extends them, else the longest kept prefix
