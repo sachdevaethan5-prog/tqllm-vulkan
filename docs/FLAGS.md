@@ -253,6 +253,7 @@ Generated from `config/debug_keys.yaml`.
 | `sample_chain` |  | sampled requests draft one chain instead of the token tree |
 | `sample_stats` |  | exact sampling: re-score rounds per sampled column, cumulative, at each reply end |
 | `seqmem` |  | Flash-Next: each per-sequence K/V buffer request on stderr |
+| `shader_info` | NAME | Vulkan on AMD (VK_AMD_shader_info): registers, LDS and scratch of every pipeline built; with a value, the disassembly of pipeline NAME into NAME.isa.txt |
 | `situ_check` |  | Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr) |
 | `split` |  | Flash-Next --split layer: every collective in order (where two ranks' sequences part) |
 | `splittime` |  | Flash-Next split prefill: per-part times for blocks of 256+ rows |

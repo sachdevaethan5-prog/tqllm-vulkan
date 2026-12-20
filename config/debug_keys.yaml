@@ -452,6 +452,9 @@ keys:
   - name: seqmem
     value: ""
     doc: "Flash-Next: each per-sequence K/V buffer request on stderr"
+  - name: shader_info
+    value: "NAME"
+    doc: "Vulkan on AMD (VK_AMD_shader_info): registers, LDS and scratch of every pipeline built; with a value, the disassembly of pipeline NAME into NAME.isa.txt"
   - name: situ_check
     value: ""
     doc: "Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr)"

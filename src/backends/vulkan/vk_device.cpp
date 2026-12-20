@@ -1,5 +1,7 @@
 #include "vk_device.hpp"
 #include "vk_shaders.hpp"
+#include "debug.hpp"
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -103,6 +105,12 @@ Device::Device(int index) {
         vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, ep.data());
         bool has = false;
         for (const auto & x : ep) has = has || std::strcmp(x.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0;
+        bool has_info = false;
+        for (const auto & x : ep) has_info = has_info || std::strcmp(x.extensionName, VK_AMD_SHADER_INFO_EXTENSION_NAME) == 0;
+        if (has_info && debug_on("shader_info")) {  // per-pipeline registers / LDS / scratch, and a disassembly on request
+            exts.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
+            shader_info_ = true;
+        }
         if (has && !(e && std::atoi(e) == 0)) {
             VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR fdot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
             VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -412,6 +420,27 @@ const Pipeline & Device::pipeline(const std::string & name) {
     cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, p->module, "main", nullptr};
     cpi.layout = p->layout;
     check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &cpi, nullptr, &p->pipeline), "vkCreateComputePipelines");
+    if (shader_info_) {
+        auto info = reinterpret_cast<PFN_vkGetShaderInfoAMD>(vkGetDeviceProcAddr(device_, "vkGetShaderInfoAMD"));
+        VkShaderStatisticsInfoAMD st{};
+        size_t sz = sizeof(st);
+        if (info && info(device_, p->pipeline, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_STATISTICS_AMD, &sz, &st) == VK_SUCCESS)
+            std::fprintf(stderr, "vk shader %s: vgprs %u/%u sgprs %u/%u lds %u bytes scratch %u bytes\n", name.c_str(),
+                         st.resourceUsage.numUsedVgprs, st.numAvailableVgprs, st.resourceUsage.numUsedSgprs, st.numAvailableSgprs,
+                         unsigned(st.resourceUsage.ldsUsageSizeInBytes), unsigned(st.resourceUsage.scratchMemUsageInBytes));
+        const char * want = debug_cstr("shader_info");
+        if (info && want && name == want) {
+            size_t n = 0;
+            if (info(device_, p->pipeline, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &n, nullptr) == VK_SUCCESS && n) {
+                std::vector<char> text(n);
+                if (info(device_, p->pipeline, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD, &n, text.data()) == VK_SUCCESS) {
+                    const std::string path = name + ".isa.txt";
+                    if (FILE * f = std::fopen(path.c_str(), "wb")) { std::fwrite(text.data(), 1, n, f); std::fclose(f); }
+                    std::fprintf(stderr, "vk shader %s: disassembly in %s\n", name.c_str(), path.c_str());
+                }
+            }
+        }
+    }
     pipelines_.push_back(std::move(p));
     return *pipelines_.back();
 }

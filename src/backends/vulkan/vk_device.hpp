@@ -123,7 +123,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t family_ = 0, subgroup_ = 0;
-    bool int_dot_ = false;
+    bool int_dot_ = false, shader_info_ = false;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     // upload_batch's two staging buffers: one fills while the other's copy runs
