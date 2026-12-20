@@ -39,6 +39,9 @@ SpinPool::SpinPool(int threads, const std::vector<int> & cores, int idle_us) : t
 SpinPool::~SpinPool() {
     stop_.store(true);
     epoch_.fetch_add(1);
+#if defined(_WIN32)
+    epoch_.notify_all();
+#endif
     for (auto & t : workers_) t.join();
 }
 void SpinPool::loop(int id) {
@@ -48,8 +51,14 @@ void SpinPool::loop(int id) {
         int spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             relax();
-            if (++spins % 4096 == 0 && std::chrono::steady_clock::now() - last > std::chrono::microseconds(idle_us_))
+            if (++spins % 4096 == 0 && std::chrono::steady_clock::now() - last > std::chrono::microseconds(idle_us_)) {
+#if defined(_WIN32)
+                // Wake on the next dispatch even when the Windows sleep timer is coarse.
+                epoch_.wait(seen, std::memory_order_acquire);
+#else
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
+#endif
+            }
         }
         seen = epoch_.load(std::memory_order_acquire);
         if (stop_.load()) return;
@@ -61,6 +70,9 @@ void SpinPool::run(const std::function<void(int)> & fn) {
     fn_ = &fn;
     pending_.store(threads_ - 1, std::memory_order_release);
     epoch_.fetch_add(1, std::memory_order_acq_rel);
+#if defined(_WIN32)
+    epoch_.notify_all();
+#endif
     fn(0);
     while (pending_.load(std::memory_order_acquire)) relax();
 }
