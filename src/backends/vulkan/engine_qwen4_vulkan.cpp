@@ -1118,7 +1118,7 @@ private:
     // TQLLM_VK_MISS_UPLOADS=-1: every miss uploaded (the card computes every expert)
     int miss_uploads_ = [] {
         const char * e = std::getenv("TQLLM_VK_MISS_UPLOADS");
-        return e && *e ? std::max(-1, std::atoi(e)) : 2;
+        return e && *e ? std::max(-1, std::atoi(e)) : 3;
     }();
     bool cpu_miss_ = miss_uploads_ >= 0;
     std::vector<cpu::ExpertBank> banks_cpu_;

@@ -133,19 +133,26 @@ void pairs_by_expert(const int * ids, int pairs, std::vector<int> & start, std::
     std::vector<int> at(start.begin(), start.end() - 1);
     for (int p = 0; p < pairs; ++p) if (ids[p] >= 0) order[size_t(at[size_t(ids[p])]++)] = p;
 }
+// the experts with at least one pair: work items cover only these (a sparse id range would otherwise hand the workers
+// thousands of empty items through one contended counter)
+std::vector<int> used_experts(const std::vector<int> & start) {
+    std::vector<int> used;
+    for (int e = 0; e + 1 < int(start.size()); ++e) if (start[size_t(e)] != start[size_t(e) + 1]) used.push_back(e);
+    return used;
+}
 }  // namespace
 
 void expert_gate_up_batch(const ExpertBank & bank, const Xq * xq, const int * ids, int tokens, int k, float * gu, SpinPool & pool) {
     const int H = bank.hidden, F = bank.ff, pairs = tokens * k;
     std::vector<int> start, order;
     pairs_by_expert(ids, pairs, start, order);
-    const int experts = int(start.size()) - 1, per = 2 * F / kExpertChunk, total = experts * per;
+    const std::vector<int> used = used_experts(start);
+    const int per = 2 * F / kExpertChunk, total = int(used.size()) * per;
     // work item = (expert, 64-row chunk of [gate; up]): the chunk's rows stay in cache across the expert's tokens
     std::atomic<int> next{0};
     pool.run([&](int) {
         for (int w; (w = next.fetch_add(1, std::memory_order_relaxed)) < total;) {
-            const int e = w / per, r = (w % per) * kExpertChunk, which = r / F, row = r % F;
-            if (start[size_t(e)] == start[size_t(e) + 1]) continue;
+            const int e = used[size_t(w / per)], r = (w % per) * kExpertChunk, which = r / F, row = r % F;
             const uint32_t type = which ? bank.up_type : bank.gate_type;
             const uint8_t * W = which ? bank.up + e * bank.up_bytes : bank.gate + e * bank.gate_bytes;
             std::vector<const Xq *> xs;
@@ -169,12 +176,12 @@ void expert_down_batch(const ExpertBank & bank, const Xq * hq, const int * ids, 
     const int H = bank.hidden, F = bank.ff, pairs = tokens * k;
     std::vector<int> start, order;
     pairs_by_expert(ids, pairs, start, order);
-    const int experts = int(start.size()) - 1, per = H / kExpertChunk, total = experts * per;
+    const std::vector<int> used = used_experts(start);
+    const int per = H / kExpertChunk, total = int(used.size()) * per;
     std::atomic<int> next{0};
     pool.run([&](int) {
         for (int w; (w = next.fetch_add(1, std::memory_order_relaxed)) < total;) {
-            const int e = w / per, row = (w % per) * kExpertChunk;
-            if (start[size_t(e)] == start[size_t(e) + 1]) continue;
+            const int e = used[size_t(w / per)], row = (w % per) * kExpertChunk;
             const uint8_t * W = bank.down + e * bank.down_bytes;
             std::vector<const Xq *> xs;
             std::vector<float *> ys;
