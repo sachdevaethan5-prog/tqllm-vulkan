@@ -92,11 +92,40 @@ Device::Device(int index) {
     VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     want.features.shaderInt16 = VK_TRUE;
     want.pNext = &w11;
+    // packed int8 dot products (RDNA2+, Turing+): the batch-8 matmuls quantize activations to int8 when accelerated
+    std::vector<const char *> exts;
+    VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR wdot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
+    {
+        const char * e = std::getenv("TQLLM_VK_INT_DOT");
+        uint32_t en = 0;
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, nullptr);
+        std::vector<VkExtensionProperties> ep(en);
+        vkEnumerateDeviceExtensionProperties(phys_, nullptr, &en, ep.data());
+        bool has = false;
+        for (const auto & x : ep) has = has || std::strcmp(x.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0;
+        if (has && !(e && std::atoi(e) == 0)) {
+            VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR fdot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &fdot;
+            vkGetPhysicalDeviceFeatures2(phys_, &f2);
+            VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR pdot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &pdot;
+            vkGetPhysicalDeviceProperties2(phys_, &p2);
+            if (fdot.shaderIntegerDotProduct && pdot.integerDotProduct4x8BitPackedSignedAccelerated) {
+                int_dot_ = true;
+                exts.push_back(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+                wdot.shaderIntegerDotProduct = VK_TRUE;
+                w12.pNext = &wdot;
+            }
+        }
+    }
     const float prio = 1.f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = family_; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &want; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = uint32_t(exts.size()); dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
     check(vkCreateDevice(phys_, &dci, nullptr, &device_), "vkCreateDevice");
     vkGetDeviceQueue(device_, family_, 0, &queue_);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};

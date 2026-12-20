@@ -37,7 +37,7 @@ set(TQ_VK_SHADERS
   "mvq8_r1|matvec_q8|ROWS=1|4|16" "mvq8_r2|matvec_q8|ROWS=2|4|16" "mvq8_r4|matvec_q8|ROWS=4|4|16"
   "mviq4_r2|matvec_iq4|ROWS=2|3|16" "mviq4_r4|matvec_iq4|ROWS=4|3|16"
   "mviq4_r2_q4|matvec_iq4|ROWS=2,QUERIES=4|3|16" "mviq4_r2_q8|matvec_iq4|ROWS=2,QUERIES=8|3|16"
-  "b8_q8|matmul8|FMT=8|4|16" "b8_q4_k|matmul8|FMT=12|4|16" "b8_q5_k|matmul8|FMT=13|4|16" "b8_q6_k|matmul8|FMT=14|4|20" "b8_iq4_xs|matmul8|FMT=23|3|16"
+  "b8_q8|matmul8|FMT=8|4|16" "b8_q4_k|matmul8|FMT=12|4|16" "b8_q5_k|matmul8|FMT=13|4|16" "b8_q6_k|matmul8|FMT=14|4|20" "b8_iq4_xs|matmul8|FMT=23|3|16" "b8q_q8|matmul8q|FMT=8|4|16" "b8q_q4_k|matmul8q|FMT=12|4|16" "b8q_q5_k|matmul8q|FMT=13|4|16" "b8q_q6_k|matmul8q|FMT=14|4|20"
   "b16_q8|matmul16|FMT=8|4|16" "b16_q4_k|matmul16|FMT=12|4|16" "b16_q5_k|matmul16|FMT=13|4|16" "b16_iq4_xs|matmul16|FMT=23|3|16"
   "df_conv|dflash2|MODE=1|4|16" "df_kv_write|dflash2|MODE=2|4|24" "df_attn|dflash2|MODE=3|5|28" "df_add|dflash2|MODE=4|2|4" "df_swiglu|dflash2|MODE=5|2|8" "df_topk16|dflash2|MODE=6|4|12"
   "mm2_q8s|matmul|FMT=16,MR=2,FMACHAIN=1|3|28"

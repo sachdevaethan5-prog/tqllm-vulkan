@@ -11,6 +11,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_MLX_CACHE_LIMIT_MIB` | - | MiB: MLX buffer-cache limit for the Mac tools (default 512) |  |
 | `TQLLM_MLX_PREFILL_CHUNK` | - | N: prefill chunk rows for tqmlx-dflash (>= 128; 2048 is the measured best) |  |
 | `TQLLM_VK_DEVICE` | - | N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU |  |
+| `TQLLM_VK_INT_DOT` | 1 | 0: Vulkan never uses packed int8 dot products (the batch-8 matmuls then stay in FP32 with FP32 activations) |  |
 | `TQLLM_VK_EXPERT_SLOTS` | - | N: Vulkan qwen4exp keeps at most N routed experts per layer on the card (default: what the card has left) |  |
 | `TQLLM_VK_MARGIN_MB` | 640 | MiB (64-4096): Vulkan Qwen3 MoE device memory to leave free when sizing the hot expert cache |  |
 | `TQLLM_VK_MISS_UPLOADS` | 2 | N: Vulkan qwen4exp decode uploads at most N missed experts a layer per step and runs the rest on the CPU (-1: every miss uploaded, none on the CPU) |  |

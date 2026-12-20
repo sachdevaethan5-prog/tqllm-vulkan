@@ -106,6 +106,8 @@ public:
     const Pipeline & pipeline(const std::string & name);  // built-in shader by name (vk_shaders.hpp), built on first use
     std::string name() const { return name_; }
     uint32_t subgroup() const { return subgroup_; }
+    // packed signed int8 dot products are enabled and hardware accelerated (VK_KHR_shader_integer_dot_product)
+    bool int_dot() const { return int_dot_; }
     size_t device_bytes() const { return device_bytes_; }  // device-local bytes allocated by this process
     size_t device_heap() const;                             // the largest device-local heap
     double timestamp_ns() const { return ts_period_; }
@@ -117,6 +119,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t family_ = 0, subgroup_ = 0;
+    bool int_dot_ = false;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     // upload_batch's two staging buffers: one fills while the other's copy runs

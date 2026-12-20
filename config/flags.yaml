@@ -15,6 +15,10 @@ flags:
     kind: user
     default: "-"
     doc: "N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU"
+  - name: TQLLM_VK_INT_DOT
+    kind: user
+    default: "1"
+    doc: "0: Vulkan never uses packed int8 dot products (the batch-8 matmuls then stay in FP32 with FP32 activations)"
   - name: TQLLM_VK_EXPERT_SLOTS
     kind: user
     default: "-"
