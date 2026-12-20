@@ -83,7 +83,7 @@ void fill(uint buf, Raw r, uint c, uint lr, uint lh, uint tt, uint xh, bool xlan
 #if FMT == 12 || FMT == 13
     const uint sub = (c & 255u) >> 5, hi = sub & 1u;
     uvec4 v;
-    for (uint i = 0u; i < 4u; ++i) {
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
         v[i] = (r.q[i] >> (4u * hi)) & 0x0f0f0f0fu;
 #if FMT == 13
         v[i] |= ((r.e[i] >> sub) & 0x01010101u) << 4;
@@ -100,9 +100,9 @@ void fill(uint buf, Raw r, uint c, uint lr, uint lh, uint tt, uint xh, bool xlan
     const uvec4 v = r.q;
     if (lh == 0u) Ad[buf][lr / 4u][lr % 4u] = unpackHalf2x16(r.d).x;
 #endif
-    for (uint i = 0u; i < 4u; ++i) As[buf][4u * lh + i][lr / 4u][lr % 4u] = v[i];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) As[buf][4u * lh + i][lr / 4u][lr % 4u] = v[i];
     if (xlane) {
-        for (uint i = 0u; i < 4u; ++i) Bs[buf][4u * xh + i][tt / 4u][tt % 4u] = r.x[i];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) Bs[buf][4u * xh + i][tt / 4u][tt % 4u] = r.x[i];
         if (xh == 0u) {
             Bd[buf][tt / 4u][tt % 4u] = r.xd;
 #if FMT == 12 || FMT == 13
@@ -114,13 +114,13 @@ void fill(uint buf, Raw r, uint c, uint lr, uint lh, uint tt, uint xh, bool xlan
 
 void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
     ivec4 s0[GN * 4u], s1[GN * 4u];
-    for (uint j = 0u; j < GN * 4u; ++j) { s0[j] = ivec4(0); s1[j] = ivec4(0); }
+    [[unroll]] for (uint j = 0u; j < GN * 4u; ++j) { s0[j] = ivec4(0); s1[j] = ivec4(0); }
     // two words a pass: unrolling all 8 keeps every shared read in flight at once (> 256 VGPRs at BN 128: scratch spills)
     [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; k2 += 2u) [[unroll]] for (uint k = k2; k < k2 + 2u; ++k) {
         const uvec4 a0 = As[buf][k][tm], a1 = As[buf][k][16u + tm];
-        for (uint g = 0u; g < GN; ++g) {
+        [[unroll]] for (uint g = 0u; g < GN; ++g) {
             const uvec4 b = Bs[buf][k][16u * g + tn];
-            for (uint j = 0u; j < 4u; ++j) {
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                 const uint jj = 4u * g + j;
                 s0[jj] += ivec4(dot4(a0.x, b[j]), dot4(a0.y, b[j]), dot4(a0.z, b[j]), dot4(a0.w, b[j]));
                 s1[jj] += ivec4(dot4(a1.x, b[j]), dot4(a1.y, b[j]), dot4(a1.z, b[j]), dot4(a1.w, b[j]));
@@ -131,12 +131,12 @@ void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
 #if FMT == 12 || FMT == 13
     const vec4 m0 = Am[buf][tm], m1 = Am[buf][16u + tm];
 #endif
-    for (uint g = 0u; g < GN; ++g) {
+    [[unroll]] for (uint g = 0u; g < GN; ++g) {
         const vec4 bd = Bd[buf][16u * g + tn];
 #if FMT == 12 || FMT == 13
         const vec4 bm = Bm[buf][16u * g + tn];
 #endif
-        for (uint j = 0u; j < 4u; ++j) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             const uint jj = 4u * g + j;
             acc[jj][0] = fma(vec4(s0[jj]) * bd[j], d0, acc[jj][0]);
             acc[jj][1] = fma(vec4(s1[jj]) * bd[j], d1, acc[jj][1]);
@@ -164,7 +164,7 @@ void main() {
     const uint tok = min(t0 + min(tt, BN - 1u), p.n - 1u);
     const uint xrow = tok * (p.cols / 16u), xsi = tok * (p.cols / 32u);
     vec4 acc[GN * 4u][2];
-    for (uint j = 0u; j < GN * 4u; ++j) { acc[j][0] = vec4(0.0); acc[j][1] = vec4(0.0); }
+    [[unroll]] for (uint j = 0u; j < GN * 4u; ++j) { acc[j][0] = vec4(0.0); acc[j][1] = vec4(0.0); }
     const uint steps = p.cols / 32u;
     const uint off = (((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) & SMASK) * SMUL) % steps;
 #define KCOL(s) ((((s) + off) % steps) * 32u)
@@ -180,11 +180,11 @@ void main() {
         if (s + 1u < steps) fill((s + 1u) & 1u, ra, kn, lr, lh, tt, xh, xlane);
         barrier();
     }
-    for (uint g = 0u; g < GN; ++g)
-        for (uint j = 0u; j < 4u; ++j) {
+    [[unroll]] for (uint g = 0u; g < GN; ++g)
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
             const uint t = t0 + 64u * g + 4u * tn + j;
             if (t >= p.n) continue;
-            for (uint h = 0u; h < 2u; ++h) {
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
                 const uint row = r0 + 64u * h + 4u * tm;
                 if (row >= p.rows) continue;
                 const vec4 a = acc[4u * g + j][h];
