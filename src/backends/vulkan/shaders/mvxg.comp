@@ -301,6 +301,26 @@ void main() {
                 ACC_TILE(c0 + 2u, c0 + 6u, dl);
             }
         }
+#elif FMT == 12
+        // Q4_K: lane takes sub-block pairs j (qs bytes 32 j .. 32 j + 31: low nibbles columns 64 j + 0..31, high nibbles
+        // 64 j + 32..63), scales decoded once a pair, qs words loaded whole
+        const uint bb = base + b * 36u;
+        const vec2 dm = unpackHalf2x16(w32[bb]);
+        for (uint pr = 0u; pr < SUBS_PER_LANE / 2u; ++pr) {
+            const uint j = (SUBS_PER_LANE / 2u) * lx + pr;
+            float s0, m0, s1, m1;
+            scale_min(bb, 2u * j, s0, m0);
+            scale_min(bb, 2u * j + 1u, s1, m1);
+            const float d0 = dm.x * s0, n0 = dm.y * m0, d1 = dm.x * s1, n1 = dm.y * m1;
+            for (uint k = 0u; k < 8u; k += 2u) {
+                const uint ua = w32[bb + 4u + 8u * j + k], ub = w32[bb + 5u + 8u * j + k];
+                const vec4 v0 = vec4(ua & 15u, (ua >> 8) & 15u, (ua >> 16) & 15u, (ua >> 24) & 15u) * d0 - n0;
+                const vec4 v1 = vec4(ub & 15u, (ub >> 8) & 15u, (ub >> 16) & 15u, (ub >> 24) & 15u) * d0 - n0;
+                const vec4 v2 = vec4((ua >> 4) & 15u, (ua >> 12) & 15u, (ua >> 20) & 15u, ua >> 28) * d1 - n1;
+                const vec4 v3 = vec4((ub >> 4) & 15u, (ub >> 12) & 15u, (ub >> 20) & 15u, ub >> 28) * d1 - n1;
+                ACC_TILE(16u * j + k, 16u * j + 8u + k, 1.0);
+            }
+        }
 #else
         float v[16];
         uint i0, i1;
