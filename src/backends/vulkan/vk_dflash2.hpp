@@ -136,6 +136,12 @@ public:
     uint32_t features() const { return uint32_t(layers_.size()) * hidden_; }
     size_t vram_bytes() const { return vram_bytes_; }
     void set_tau(float t) { tau_ = t; }
+    // the K / V rings (positions modulo the ring): the drafter's whole state, which a prompt checkpoint copies
+    std::vector<const Buffer *> kv_buffers() const {
+        std::vector<const Buffer *> v;
+        for (const auto & y : L_) { v.push_back(&y.kc); v.push_back(&y.vc); }
+        return v;
+    }
 
     // Inject n (1..8) committed target feature rows from feat_buf at byte_offset into pos0..pos0+n-1
     void inject(const Buffer & feat_buf, uint32_t n, uint32_t pos0, size_t byte_offset = 0) {

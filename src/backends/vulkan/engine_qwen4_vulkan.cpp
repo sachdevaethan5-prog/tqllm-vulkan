@@ -19,9 +19,11 @@
 #include "vk_dflash2.hpp"
 #include "vk_iq.hpp"
 #include "vk_layout.hpp"
+#include "vk_prompt_prefix.hpp"
 #include "token_sampling.hpp"
 #include "../../models/qwen/qwen4exp/qwen4exp.hpp"
 #include <algorithm>
+#include <array>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -117,7 +119,9 @@ struct Layer {
 
 class VulkanQwen4 final : public Engine {
 public:
-    VulkanQwen4(const std::string & path, uint32_t context, const std::string & draft_path = {}) : map_(path) {
+    VulkanQwen4(const std::string & path, uint32_t context, const std::string & draft_path = {}, bool prompt_cache = true)
+        : map_(path) {
+        keep_prompt_ = prompt_cache;
         const GgufFile & f = map_.file();
         cfg_ = qwen4exp_config(f);
         auto meta = [&](const std::string & key) {
@@ -305,11 +309,13 @@ public:
         }
         plan_slots();
         warm_host_tables();
+        if (keep_prompt_) for (auto & c : checkpoints_) make_prompt_checkpoint(c);
         reset_state();
         stats_on_ = debug_on("profile");
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
         if (qsa_) note += ", QSA top-" + std::to_string(budget_) + " beyond " + std::to_string(qwidth_) + " positions";
         if (drafter_) note += ", DFlash2 (" + std::to_string(drafter_->vram_bytes() >> 20) + " MiB)";
+        if (keep_prompt_) note += ", prompt cache (2 x " + std::to_string(checkpoints_[0].state.bytes >> 20) + " MiB host)";
         if (stats_on_)
             std::cerr << "q4vk: " << note << ", vram " << (dev_.device_bytes() >> 20) << "/" << (dev_.device_heap() >> 20)
                       << " MiB, slot_bytes[0]=" << (L_[0].slot_bytes >> 10) << " KiB\nq4vk memory: " << memory_plan() << "\n";
@@ -326,7 +332,30 @@ public:
         }
     }
 
-    uint32_t step(uint32_t token, uint32_t pos, bool sample, float *) override {
+    // the Engine calls from outside a request leave the cache holding other tokens: the kept prompt is dropped
+    uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
+        forget_prompt();
+        return step_impl(token, pos, sample, capture);
+    }
+    bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
+        forget_prompt();
+        return prefill_impl(tokens, pos);
+    }
+    void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {
+        forget_prompt();
+        verify_impl(tokens, n, pos, next);
+    }
+    void commit(int keep) override {
+        forget_prompt();
+        commit_impl(keep);
+    }
+    uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const override {
+        if (slot != 0 || !keep_prompt_) return 0;
+        uint32_t reused = vk::reusable_prompt_prefix(live_tokens_, prompt);
+        for (const auto & c : checkpoints_) reused = std::max(reused, vk::reusable_prompt_prefix(c.tokens, prompt));
+        return reused;
+    }
+    uint32_t step_impl(uint32_t token, uint32_t pos, bool sample, float *) {
         if (pos >= context_) throw std::out_of_range("position beyond the context");
         if (token >= vocab_) throw std::out_of_range("token id beyond the vocabulary");
         if (pos == 0) reset_state();
@@ -366,7 +395,7 @@ public:
         for (uint32_t off = 0; off < B; off += kBatch)
             drafter_->inject(feat_, kBatch, pos0 + off, size_t(off / kBatch) * slice_bytes);
     }
-    bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
+    bool prefill_impl(const std::vector<uint32_t> & tokens, uint32_t pos) {
         if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
         size_t i = 0;
         if (pos == 0 && !tokens.empty()) { reset_state(); }
@@ -399,17 +428,17 @@ public:
         if (i < tokens.size()) {
             const size_t rem = tokens.size() - i;
             if (rem >= 2) {
-                verify(&tokens[i], int(rem), pos + uint32_t(i), nullptr);
-                commit(int(rem));
+                verify_impl(&tokens[i], int(rem), pos + uint32_t(i), nullptr);
+                commit_impl(int(rem));
                 if (drafter_) drafter_->inject(feat_, uint32_t(rem), pos + uint32_t(i), 0);
             } else {
-                step(tokens[i], pos + uint32_t(i), false, nullptr);
+                step_impl(tokens[i], pos + uint32_t(i), false, nullptr);
                 if (drafter_) drafter_->inject(feat_, 1, pos + uint32_t(i), 0);
             }
         }
         return true;
     }
-    void verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) override {
+    void verify_impl(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
         if (n < 1 || n > int(kBatch)) throw std::invalid_argument("qwen4exp verify: n must be 1..8");
         if (pos + uint32_t(n) > context_) throw std::out_of_range("verify beyond the context");
         if (pos == 0) reset_state();
@@ -418,7 +447,7 @@ public:
         verify_ple_size_ = ple_hist_ ? ple_hist_->size() : 0;
         step_batch(tokens, uint32_t(n), pos, kBatch, next != nullptr, true, next);
     }
-    void commit(int keep) override {
+    void commit_impl(int keep) {
         if (keep < 1 || keep > int(verify_n_)) throw std::invalid_argument("qwen4exp commit: keep out of range");
         if (ple_hist_) ple_hist_->rollback(verify_ple_size_ + size_t(keep));
         if (keep == int(verify_n_) && verify_n_ == kBatch) return;
@@ -477,11 +506,36 @@ public:
         draft_depth_ = drafts > 0 ? drafts : (drafter_ ? int(drafter_->block()) - 1 : 0);
         drafted_ = 0;
         accepted_drafts_ = 0;
+        try {
+            begin_prompt(prompt);
+        } catch (...) {
+            forget_prompt();
+            throw;
+        }
+        if (first_hook_) first_hook_();
+        const auto t1 = std::chrono::steady_clock::now();
+        prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        decode_start_ = t1;
+        steps_ = 1;
+    }
+    // the prompt into the state from the longest kept prefix on, checkpoints at the end of its first and last turns, then
+    // the first token
+    void begin_prompt(const std::vector<uint32_t> & prompt) {
+        const size_t P = prompt.size();
+        size_t i = resume_prompt(prompt);
+        if (stats_on_ && i) std::cerr << "q4vk: prompt " << P << " tokens, " << i << " reused\n";
+        if (keep_prompt_) {
+            const auto at = turn_ends(prompt);
+            for (size_t c = 0; c < at.size(); ++c) {
+                if (at[c] <= i || at[c] >= P || (c && at[c] == at[0])) continue;
+                prefill_impl(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + at[c]), uint32_t(i));
+                i = at[c];
+                checkpoints_[c].save->run();
+                checkpoints_[c].tokens.assign(prompt.begin(), prompt.begin() + i);
+            }
+        }
         if (sp_.temperature <= 0.f) {
-            const size_t P = prompt.size();
-            size_t i = 0;
             const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
-            if (P > 0) reset_state();
             while (P - i > kPrefill) {
                 step_prefill_gemm(&prompt[i], kPrefill, uint32_t(i));
                 inject_prefill_feats(kPrefill, uint32_t(i));
@@ -514,26 +568,37 @@ public:
                 if (drafter_) drafter_->inject(feat_, 1, uint32_t(i), 0);
             } else {
                 uint32_t next[kBatch] = {};
-                verify(&prompt[i], int(rem), uint32_t(i), next);
-                commit(int(rem));
+                verify_impl(&prompt[i], int(rem), uint32_t(i), next);
+                commit_impl(int(rem));
                 if (drafter_) drafter_->inject(feat_, uint32_t(rem), uint32_t(i), 0);
                 pos_ = uint32_t(P);
                 out_.push_back(next[rem - 1]);
             }
         } else {
-            if (prompt.size() > 1) prefill_state(std::vector<uint32_t>(prompt.begin(), prompt.end() - 1), 0);
-            pos_ = uint32_t(prompt.size()) - 1;
+            if (P - 1 > i) prefill_impl(std::vector<uint32_t>(prompt.begin() + i, prompt.end() - 1), uint32_t(i));
+            pos_ = uint32_t(P) - 1;
             out_.push_back(next_token(prompt.back()));
             if (drafter_) drafter_->inject(feat_, 1, pos_ - 1, 0);
         }
-        if (first_hook_) first_hook_();
-        const auto t1 = std::chrono::steady_clock::now();
-        prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
-        decode_start_ = t1;
-        steps_ = 1;
+        if (keep_prompt_) live_tokens_ = prompt;
+        fed_ = 0;
     }
     bool spec_advance() override {
         if (out_.empty() || out_.size() >= count_ || (!ignore_eos_ && (out_.back() == eos_ || is_stop(out_.back())))) return false;
+        try {
+            const bool more = advance();
+            // the state holds every emitted token but the newest
+            if (keep_prompt_ && !live_tokens_.empty()) {
+                live_tokens_.insert(live_tokens_.end(), out_.begin() + fed_, out_.end() - 1);
+                fed_ = out_.size() - 1;
+            }
+            return more;
+        } catch (...) {
+            forget_prompt();
+            throw;
+        }
+    }
+    bool advance() {
         if (drafter_ && sp_.temperature <= 0.f && draft_depth_ > 0) {
             const int rem_tok = int(count_ - out_.size());
             const int rem_ctx = int(context_) - int(pos_) - 1;
@@ -559,7 +624,7 @@ public:
                 blk.push_back(anchor);
                 blk.insert(blk.end(), drafts.begin(), drafts.end());
                 uint32_t next[kBatch] = {};
-                verify(blk.data(), int(blk.size()), pos0, next);
+                verify_impl(blk.data(), int(blk.size()), pos0, next);
                 drafted_ += drafts.size();
                 int accept = 1;
                 uint32_t emit_tok = next[0];
@@ -574,7 +639,7 @@ public:
                     if (!ignore_eos_ && (emit_tok == eos_ || is_stop(emit_tok))) stopped = true;
                 }
                 const auto tc0 = stats_on_ ? clk::now() : clk::time_point{};
-                commit(accept);
+                commit_impl(accept);
                 const auto ti0 = stats_on_ ? clk::now() : clk::time_point{};
                 if (stats_on_) t_commit_ms_ += std::chrono::duration<double, std::milli>(ti0 - tc0).count();
                 drafter_->inject(feat_, uint32_t(accept), pos0);
@@ -634,6 +699,7 @@ public:
     }
     double hit_rate() const { return picks_ ? double(hits_) / double(picks_) : 0.0; }
     std::string profile(uint32_t token, uint32_t pos) {
+        forget_prompt();
         const uint32_t in[4] = {token, pos, 1u, 0u};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         dequantize_host(embed_type_, map_.tensor("token_embd.weight").data + row_bytes(embed_type_, uint32_t(hidden_)) * token,
@@ -674,6 +740,7 @@ public:
     }
     // GPU time per kernel and host wall time of one speculative verify pass (8 rows, rollback snapshots on), after the prompt
     std::string profile_v8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
+        forget_prompt();
         using clk = std::chrono::steady_clock;
         const uint32_t B = kBatch, n = uint32_t(std::min<size_t>(B, tokens.size()));
         const uint32_t in[4] = {tokens[0], pos0, B, 0u};
@@ -749,6 +816,7 @@ public:
         return out;
     }
     std::string profile_b8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
+        forget_prompt();
         const uint32_t B = kPrefill;
         const uint32_t in[4] = {tokens[0], pos0, B, 0u};
         std::memcpy(step_in_.mapped, in, sizeof(in));
@@ -829,8 +897,71 @@ private:
     std::chrono::steady_clock::time_point decode_start_;
     std::vector<uint32_t> stop_ids_;
     bool is_stop(uint32_t t) const { return std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end(); }
+    // ---- prompt cache: the state of the last request's tokens (live) and two checkpoints of the recurrent state ----
+    // The K / V rows and indexer blocks are kept by position, so a prefix of what the cache holds needs only the recurrent
+    // state at its end: the GDN conv history and state, the PLE ring, the QSA key rings and the drafter's K / V rings.
+    // Checkpoint 0 ends the prompt's first turn (system prompt and tools: shared by new conversations), checkpoint 1 its last
+    // complete turn (the next request of an agent loop repeats it and rewrites what follows, the reply's template).
+    struct PromptCheckpoint {
+        Buffer state;
+        std::unique_ptr<Graph> save, restore;
+        std::vector<uint32_t> tokens;
+    };
+    void forget_prompt() {
+        live_tokens_.clear();
+        for (auto & c : checkpoints_) c.tokens.clear();
+    }
+    void make_prompt_checkpoint(PromptCheckpoint & c) {
+        std::vector<const Buffer *> state;
+        for (const auto & L : L_) {
+            if (!L.attention) { state.push_back(&L.hist); state.push_back(&L.state); }
+            if (L.qsa) state.push_back(&L.ik_ring);
+            if (L.ple) state.push_back(&L.ple_ring);
+        }
+        if (drafter_) for (const Buffer * b : drafter_->kv_buffers()) state.push_back(b);
+        size_t bytes = 0;
+        for (const Buffer * b : state) bytes += b->bytes;
+        c.state = dev_.host_buffer(bytes);
+        c.save = std::make_unique<Graph>(dev_);
+        c.restore = std::make_unique<Graph>(dev_);
+        size_t at = 0;
+        for (const Buffer * b : state) {
+            c.save->copy(*b, 0, c.state, at, b->bytes); c.save->parallel();
+            c.restore->copy(c.state, at, *b, 0, b->bytes); c.restore->parallel();
+            at += b->bytes;
+        }
+        c.save->finish();
+        c.restore->finish();
+    }
+    // the positions after the prompt's first and last end-of-turn tokens (0: none)
+    std::array<size_t, 2> turn_ends(const std::vector<uint32_t> & prompt) const {
+        std::array<size_t, 2> at{0, 0};
+        for (size_t i = 0; i + 1 < prompt.size(); ++i)
+            if (prompt[i] == eos_ || is_stop(prompt[i])) {
+                if (!at[0]) at[0] = i + 1;
+                at[1] = i + 1;
+            }
+        return at;
+    }
+    // the state for prompt[0, reused): the live tokens when the prompt extends them, else the longest matching checkpoint
+    size_t resume_prompt(const std::vector<uint32_t> & prompt) {
+        uint32_t reused = keep_prompt_ ? vk::reusable_prompt_prefix(live_tokens_, prompt) : 0;
+        int from = -1;
+        if (keep_prompt_)
+            for (size_t c = 0; c < checkpoints_.size(); ++c) {
+                const uint32_t r = vk::reusable_prompt_prefix(checkpoints_[c].tokens, prompt);
+                if (r > reused) { reused = r; from = int(c); }
+            }
+        // the positions from `reused` on are rewritten: a checkpoint past them no longer matches the cache
+        for (auto & c : checkpoints_) if (c.tokens.size() > reused) c.tokens.clear();
+        live_tokens_.clear();
+        if (!reused) { reset_state(); return 0; }
+        if (from >= 0) checkpoints_[size_t(from)].restore->run();
+        if (ple_hist_) ple_hist_->assign(std::vector<int32_t>(prompt.begin(), prompt.begin() + reused));
+        return reused;
+    }
     uint32_t next_token(uint32_t token) {
-        const uint32_t greedy = step(token, pos_++, true, nullptr);
+        const uint32_t greedy = step_impl(token, pos_++, true, nullptr);
         if (sp_.temperature <= 0.f) return greedy;
         const auto l = last_logits();
         std::vector<uint32_t> ids(l.size());
@@ -869,6 +1000,10 @@ private:
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
+    bool keep_prompt_ = true;
+    std::array<PromptCheckpoint, 2> checkpoints_;  // after dev_: its graphs and buffers go first
+    std::vector<uint32_t> live_tokens_;
+    size_t fed_ = 0;  // out_ tokens already in live_tokens_
     std::vector<std::unique_ptr<Graph>> graphs_, graphs_b8_, graphs_v8_, graphs_p16_;
     std::vector<std::unique_ptr<Graph>> graphs_p64_layer_, graphs_p64_exp_, graphs_p128_layer_, graphs_p128_exp_;
     std::vector<std::unique_ptr<Graph>> graphs_p256_layer_, graphs_p256_exp_;
@@ -2050,7 +2185,7 @@ bool vulkan_qwen4_supported(const std::filesystem::path & model) {
 std::unique_ptr<Engine> make_vulkan_qwen4_engine(const std::string & weights, const std::string &, uint32_t context, int slots,
                                                  const EngineOptions & options) {
     if (slots > 1) throw std::invalid_argument("not built for Vulkan: qwen4exp serves one slot");
-    return std::make_unique<VulkanQwen4>(weights, context, options.draft_model);
+    return std::make_unique<VulkanQwen4>(weights, context, options.draft_model, !options.prompt_cache_set || options.prompt_cache);
 }
 std::vector<float> vulkan_qwen4_last_logits(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).last_logits(); }
 double vulkan_qwen4_hit_rate(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).hit_rate(); }

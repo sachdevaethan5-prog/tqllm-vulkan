@@ -23,7 +23,9 @@ void usage() {
                  "  --verify-four FILE: check four-token Inkling verification and partial commits on forced IDs\n"
                  "  --profile: GPU time per kernel of one decode step after the prompt\n"
                  "  --profile-prefill: GPU time per kernel of one prefill chunk of the prompt\n"
-                 "  --moe-times: MoE decode time split into GPU segments and CPU experts (--max-tokens steps)\n";
+                 "  --moe-times: MoE decode time split into GPU segments and CPU experts (--max-tokens steps)\n"
+                 "  --repeats N: run the request N times (with a drafter); --follow-up TEXT: then one more user turn after the\n"
+                 "  reply (the prompt cache reuses the conversation); --no-prompt-cache: every request from position 0\n";
 }
 // Choose the longest previous suffix match, preferring the most recent continuation.
 std::vector<uint32_t> lookup(const std::vector<uint32_t> & history) {
@@ -47,6 +49,8 @@ int main(int argc, char ** argv) {
         std::string path, prompt, force_path, verify_path, verify8_path, draft_path;
         uint32_t max_tokens = 64, context = 4096, repeats = 1;
         int draft_depth = 0;
+        std::string follow_up;
+        bool prompt_cache = true;
         bool prompt_lookup = false, raw = false, ids = false, ignore_eos = false, profile = false, profile_prefill = false, profile_verify = false, moe_times = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -76,6 +80,8 @@ int main(int argc, char ** argv) {
             else if (arg == "--draft-depth") draft_depth = std::stoi(value());
             else if (arg == "--repeats") repeats = uint32_t(std::stoul(value()));
             else if (arg == "--moe-times") moe_times = true;
+            else if (arg == "--follow-up") follow_up = value();
+            else if (arg == "--no-prompt-cache") prompt_cache = false;
             else { usage(); return 2; }
         }
         if (path.empty() || prompt.empty()) { usage(); return 2; }
@@ -253,27 +259,46 @@ int main(int argc, char ** argv) {
         if (prompt_lookup && !tqllm::vulkan_inkling_supported(path)) throw std::invalid_argument("lookup requires Inkling Vulkan");
         tqllm::EngineOptions opts;
         opts.draft_model = draft_path;
+        opts.prompt_cache = prompt_cache;
+        opts.prompt_cache_set = true;
         tqllm::Model model(path, path, context, 1, opts);
         const auto t1 = Clock::now();
         std::cerr << "engine: " << model.kernels() << "; load " << seconds(t0, t1) << " s\n";
         if (input.size() + max_tokens > model.context()) throw std::invalid_argument("prompt + max tokens exceed the context");
         if (model.has_drafter()) {
             model.set_ignore_eos(ignore_eos);
-            std::vector<uint32_t> out;
-            for (uint32_t rep = 0; rep < repeats; ++rep) {
+            std::vector<uint32_t> out, first;
+            auto run = [&](const std::vector<uint32_t> & in, const std::string & label) {
                 uint64_t stats[5] = {};
-                out = model.generate_spec(input, max_tokens, draft_depth, stats);
+                out = model.generate_spec(in, max_tokens, draft_depth, stats);
                 const double pref_s = double(stats[4]) / 1e6;
                 const double dec_s = double(stats[3]) / 1e6;
                 const double dec_toks = out.size() > 1 ? double(out.size() - 1) : 0.0;
                 const double acc_len = stats[0] > 1 ? dec_toks / double(stats[0] - 1) : 0.0;
-                std::cerr << "run " << (rep + 1) << "/" << repeats << ": prefill " << input.size() << " tok in " << pref_s
-                          << " s (" << (pref_s > 0 ? input.size() / pref_s : 0.0) << " tok/s), decode " << dec_toks
+                std::cerr << label << ": prefill " << in.size() << " tok in " << pref_s
+                          << " s (" << (pref_s > 0 ? in.size() / pref_s : 0.0) << " tok/s), decode " << dec_toks
                           << " tok in " << dec_s << " s (" << (dec_s > 0 ? dec_toks / dec_s : 0.0)
                           << " tok/s), rounds=" << (stats[0] > 0 ? stats[0] - 1 : 0) << ", drafted=" << stats[1]
                           << ", accepted=" << stats[2] << " (mean " << acc_len << " tok/round)\n";
+            };
+            for (uint32_t rep = 0; rep < repeats; ++rep) {
+                run(input, "run " + std::to_string(rep + 1) + "/" + std::to_string(repeats));
+                if (rep == 0) first = out;
+                else std::cerr << "run " << (rep + 1) << " output " << (out == first ? "equals" : "DIFFERS FROM") << " run 1\n";
             }
             std::cout << tokenizer.decode(out) << "\n";
+            if (!follow_up.empty()) {
+                auto next = input;
+                next.insert(next.end(), out.begin(), out.end());
+                const auto end = tokenizer.encode("<|im_end|>");
+                if (out.empty() || end.size() != 1 || out.back() != end[0]) next.insert(next.end(), end.begin(), end.end());
+                const auto turn = tokenizer.encode("\n<|im_start|>user\n" + follow_up +
+                                                   "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                next.insert(next.end(), turn.begin(), turn.end());
+                if (next.size() + max_tokens > model.context()) throw std::invalid_argument("follow-up exceeds the context");
+                run(next, "follow-up");
+                std::cout << "--- follow-up ---\n" << tokenizer.decode(out) << "\n";
+            }
             if (ids) {
                 std::cout << "prompt_ids:";
                 for (auto t : input) std::cout << ' ' << t;
