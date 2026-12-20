@@ -11,6 +11,7 @@
 #include "hot_experts.hpp"
 #include "token_sampling.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -86,6 +87,12 @@ struct Layer {
     bool gpu_experts = false;
     Buffer gu_pool, down_pool;
     HotExperts hot;
+};
+
+struct PromptCheckpoint {
+    Buffer recurrent;
+    std::unique_ptr<Graph> save, restore;
+    std::vector<uint32_t> tokens;
 };
 
 int meta_int(const GgufFile & f, const std::string & key) {
@@ -218,28 +225,30 @@ public:
             ptiles_ = dev_.host_buffer((pairs / 64 + 257) * 16); ptiles_dev_ = dev_.device_buffer((pairs / 64 + 257) * 16);
             ppairs_ = dev_.host_buffer(pairs * 8); ppairs_dev_ = dev_.device_buffer(pairs * 8);
         }
-        if (keep_prompt_) make_prompt_checkpoint();
+        if (keep_prompt_) for (auto & checkpoint : checkpoints_) make_prompt_checkpoint(checkpoint);
         reset_state();
         note = "Vulkan " + dev_.name() + note;
     }
 
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float * capture) override {
         live_tokens_.clear();
-        checkpoint_tokens_.clear();
+        for (auto & checkpoint : checkpoints_) checkpoint.tokens.clear();
         return run_step(token, pos, sample, capture);
     }
 
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
         live_tokens_.clear();
-        checkpoint_tokens_.clear();
+        for (auto & checkpoint : checkpoints_) checkpoint.tokens.clear();
         run_prefill(tokens, pos);
         return true;
     }
 
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const override {
         if (slot != 0 || !keep_prompt_) return 0;
-        return std::max(vk::reusable_prompt_prefix(live_tokens_, prompt),
-                        vk::reusable_prompt_prefix(checkpoint_tokens_, prompt));
+        uint32_t reused = vk::reusable_prompt_prefix(live_tokens_, prompt);
+        for (const auto & checkpoint : checkpoints_)
+            reused = std::max(reused, vk::reusable_prompt_prefix(checkpoint.tokens, prompt));
+        return reused;
     }
 
 private:
@@ -263,7 +272,8 @@ private:
         return next;
     }
     // prompt tokens at positions pos .. pos + n - 1 without the LM head, kChunk tokens per pass over the weights
-    void run_prefill(std::span<const uint32_t> tokens, uint32_t pos, uint32_t save_at = 0) {
+    void run_prefill(std::span<const uint32_t> tokens, uint32_t pos,
+                     const std::array<uint32_t, 2> & save_at = {}) {
         if (tokens.empty()) return;
         if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
         if (pos == 0) reset_state();
@@ -301,9 +311,11 @@ private:
                 if (!g) g = record_prefill(n);
                 g->run();
             }
-            if (pos + at + n == save_at) {
-                checkpoint_tokens_.clear();
-                if (save_prompt_) save_prompt_->run();
+            for (size_t i = 0; i < save_at.size(); ++i) {
+                if (pos + at + n != save_at[i]) continue;
+                auto & checkpoint = checkpoints_[i];
+                checkpoint.tokens.clear();
+                if (checkpoint.save) checkpoint.save->run();
             }
         }
     }
@@ -327,16 +339,27 @@ public:
         const uint32_t reused = prefix_reuse(0, prompt);
         const bool restore = reused != 0 && reused != live_tokens_.size();
         live_tokens_.clear();
-        if (!reused) checkpoint_tokens_.clear();
-        if (restore && restore_prompt_) restore_prompt_->run();
+        for (auto & checkpoint : checkpoints_) {
+            // Diverging from an earlier prefix will overwrite attention rows beyond
+            // that point. A snapshot whose recurrent state was saved there is stale.
+            if (checkpoint.tokens.size() > reused) checkpoint.tokens.clear();
+            if (restore && checkpoint.restore && vk::reusable_prompt_prefix(checkpoint.tokens, prompt) == reused)
+                checkpoint.restore->run();
+        }
 
         // Keep the last complete prefill batch. If the client rewrites the generated
         // answer or chat delimiters, we can still reuse the earlier K/V and GDN state.
         pos_ = static_cast<uint32_t>(prompt.size() - 1);
-        const uint32_t checkpoint = reused + ((pos_ - reused) / kChunk) * kChunk;
-        const bool save = keep_prompt_ && checkpoint > reused;
-        run_prefill(std::span(prompt).subspan(reused, pos_ - reused), reused, save ? checkpoint : 0);
-        if (save) checkpoint_tokens_.assign(prompt.begin(), prompt.begin() + checkpoint);
+        const uint32_t rolling = reused + ((pos_ - reused) / kChunk) * kChunk;
+        // A new request can share tool definitions and system instructions even
+        // when it no longer shares the recent conversation checkpoint.
+        const bool save_shared = keep_prompt_ && reused < kSharedPrefix && rolling >= kSharedPrefix &&
+                                 (kSharedPrefix - reused) % kChunk == 0;
+        const std::array<uint32_t, 2> save_at{save_shared ? kSharedPrefix : 0,
+            keep_prompt_ && rolling > reused && !(save_shared && rolling == kSharedPrefix) ? rolling : 0};
+        run_prefill(std::span(prompt).subspan(reused, pos_ - reused), reused, save_at);
+        for (size_t i = 0; i < save_at.size(); ++i)
+            if (save_at[i]) checkpoints_[i].tokens.assign(prompt.begin(), prompt.begin() + save_at[i]);
         count_ = count;
         out_.push_back(next_token(prompt.back()));
         if (keep_prompt_) live_tokens_ = prompt;
@@ -379,7 +402,7 @@ public:
     size_t kv_device_bytes() const override { return kv_token_bytes() * context_; }
     std::string profile(uint32_t token, uint32_t pos) {
         live_tokens_.clear();
-        checkpoint_tokens_.clear();
+        for (auto & checkpoint : checkpoints_) checkpoint.tokens.clear();
         const uint32_t in[2] = {token, pos};
         std::memcpy(step_in_.mapped, in, sizeof(in));
         auto g = record(true, false, true);
@@ -390,7 +413,7 @@ public:
     std::string profile_prefill(const std::vector<uint32_t> & tokens) {
         if (moe_) throw std::invalid_argument("prefill profile: dense models only");
         live_tokens_.clear();
-        checkpoint_tokens_.clear();
+        for (auto & checkpoint : checkpoints_) checkpoint.tokens.clear();
         const uint32_t n = uint32_t(std::min<size_t>(kChunk, tokens.size()));
         reset_state();
         std::memcpy(ids_.mapped, tokens.data(), n * 4);
@@ -432,7 +455,7 @@ private:
     std::mt19937_64 rng_{0};
     bool ignore_eos_ = false;
     bool keep_prompt_;
-    std::vector<uint32_t> live_tokens_, checkpoint_tokens_;
+    std::vector<uint32_t> live_tokens_;
     std::function<void()> first_hook_;
     std::vector<uint32_t> out_;
     uint32_t pos_ = 0, count_ = 0;
@@ -453,8 +476,7 @@ private:
         return draw(top_dist(top, ids.data(), sp_, out_), rng_);
     }
     vk::Device dev_;
-    Buffer prompt_checkpoint_;
-    std::unique_ptr<Graph> save_prompt_, restore_prompt_;
+    std::array<PromptCheckpoint, 2> checkpoints_;
     MappedGguf map_;
     int layers_, hidden_, ffn_, heads_, kv_heads_, hd_, rot_, kh_, vh_, dk_, dv_, conv_, interval_;
     bool moe_ = false;
@@ -482,6 +504,7 @@ private:
     std::unique_ptr<Graph> head_graph_, body_graph_, capture_graph_;
     // prompt processing: activations of kChunk tokens, row-major [token][features]
     static constexpr uint32_t kChunk = 512;
+    static constexpr uint32_t kSharedPrefix = 4 * kChunk;
     static constexpr size_t kReplanInPrompt = 128;  // prompts this long re-plan the resident experts inside the chunks
     std::deque<int> trickle_;                        // layers whose resident set is re-planned in the next decode steps
     Buffer ids_, px_, pn_, pq_, pk_, pv2_, pao_, pqkv_, pf_, pz_, pa_, pb_, pgo_, pg_, pu_;
@@ -785,19 +808,19 @@ private:
             if (!L.attention) { dev_.fill_zero(L.hist); dev_.fill_zero(L.state); }
     }
 
-    void make_prompt_checkpoint() {
+    void make_prompt_checkpoint(PromptCheckpoint & checkpoint) {
         size_t bytes = 0;
         for (const auto & layer : L_) if (!layer.attention) bytes += layer.hist.bytes + layer.state.bytes;
         if (!bytes) return;
-        prompt_checkpoint_ = dev_.host_buffer(bytes);
-        save_prompt_ = std::make_unique<Graph>(dev_);
-        restore_prompt_ = std::make_unique<Graph>(dev_);
+        checkpoint.recurrent = dev_.host_buffer(bytes);
+        checkpoint.save = std::make_unique<Graph>(dev_);
+        checkpoint.restore = std::make_unique<Graph>(dev_);
         size_t offset = 0;
         for (const auto & layer : L_) {
             if (layer.attention) continue;
             for (const Buffer * recurrent : {&layer.hist, &layer.state}) {
-                save_prompt_->copy(*recurrent, 0, prompt_checkpoint_, offset, recurrent->bytes);
-                restore_prompt_->copy(prompt_checkpoint_, offset, *recurrent, 0, recurrent->bytes);
+                checkpoint.save->copy(*recurrent, 0, checkpoint.recurrent, offset, recurrent->bytes);
+                checkpoint.restore->copy(checkpoint.recurrent, offset, *recurrent, 0, recurrent->bytes);
                 offset += recurrent->bytes;
             }
         }
