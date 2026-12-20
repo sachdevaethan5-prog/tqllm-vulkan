@@ -115,8 +115,7 @@ void fill(uint buf, Raw r, uint c, uint lr, uint lh, uint tt, uint xh, bool xlan
 void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
     ivec4 s0[GN * 4u], s1[GN * 4u];
     for (uint j = 0u; j < GN * 4u; ++j) { s0[j] = ivec4(0); s1[j] = ivec4(0); }
-    // two words a pass: unrolling all 8 keeps every shared read in flight at once (> 256 VGPRs at BN 128: scratch spills)
-    [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; k2 += 2u) [[unroll]] for (uint k = k2; k < k2 + 2u; ++k) {
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
         const uvec4 a0 = As[buf][k][tm], a1 = As[buf][k][16u + tm];
         for (uint g = 0u; g < GN; ++g) {
             const uvec4 b = Bs[buf][k][16u * g + tn];
