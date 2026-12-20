@@ -94,7 +94,7 @@ file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_headers.inc CONTENT "${TQ_VK_INCLUD
 file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_table.inc CONTENT "${TQ_VK_TABLE}")
 add_custom_target(tqvk_shaders DEPENDS ${TQ_VK_HEADERS})
 # the backend's sources go into tqllm itself: register_builtin_engines() (builtin_vulkan.cpp) is called by registry.cpp
-set(TQLLM_VULKAN_SOURCES src/models/inkling2/loop/inkling2_gguf.cpp src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp src/formats/weight/tqsense.cpp ${TQ_VK_SRC}/vk_iq.cpp ${TQ_VK_SRC}/engine_qwen4_vulkan.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
+set(TQLLM_VULKAN_SOURCES src/models/inkling2/loop/inkling2_gguf.cpp src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp src/formats/weight/tqsense.cpp ${TQ_VK_SRC}/vk_iq.cpp ${TQ_VK_SRC}/engine_qwen4_vulkan.cpp ${TQ_VK_SRC}/vk_qwen4_record.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
     ${TQ_VK_SRC}/builtin_vulkan.cpp ${TQ_VK_SRC}/engine_inkling_vulkan.cpp)
 target_sources(tqllm PRIVATE ${TQLLM_VULKAN_SOURCES} src/engine/model.cpp src/engine/registry.cpp src/formats/weight/dequant.cpp
                src/core/gguf_mapped.cpp)
