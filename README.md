@@ -1,105 +1,95 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tqllm-logo-dark.png">
-    <img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/tqllm-logo.png" alt="tqllm" width="360">
-  </picture>
-</p>
+# tqllm-vulkan
 
-# tqLLM
+**A 35B model as a fast local coding agent on an 8 GB AMD card, on Windows.**
 
-> **This repository is a fork of [tqLLM](https://github.com/turbo-tan/tqllm) by David Y. Tan
-> ([@coffeecup2020](https://x.com/coffeecup2020)).** tqLLM's engine, weight formats, expert cache, decoding methods and
-> everything below this note are the tqLLM project's work, credited in [NOTICE](NOTICE) and used under the Apache
-> License 2.0. This fork adds a Windows build and speed work for the Vulkan backend on 8 GB AMD cards (Qwen4-35B-A3B on an
-> RX 6600): see [docs/guides/windows-amd-vulkan.md](docs/guides/windows-amd-vulkan.md) for what changed and the
-> measurements. For everything else, use and support [the original project](https://github.com/turbo-tan/tqllm).
+This is a fork of [tqLLM](https://github.com/turbo-tan/tqllm) by David Y. Tan
+([@coffeecup2020](https://x.com/coffeecup2020)), used under the Apache License 2.0. The engine, weight formats,
+expert cache, Vulkan backend, Qwen4 engine and DFlash2 drafter are tqLLM's work (see [NOTICE](NOTICE) and
+[Credits](#credits)). This fork adds a native Windows build and the speed work that makes Qwen4-35B-A3B fast on a
+card that holds only a quarter of it. For NVIDIA, Apple Silicon and the other models, use
+[the original project](https://github.com/turbo-tan/tqllm).
 
-**Run big open models fast on your own GPU.** One C++ program for NVIDIA (CUDA) and Apple Silicon (Metal): an
-OpenAI-compatible server, a chat page and a live monitor.
+## Results
 
-[![Release](https://img.shields.io/github/v/release/turbo-tan/tqllm)](https://github.com/turbo-tan/tqllm/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-davidytan2000-BD5FFF?logo=buymeacoffee&logoColor=white)](https://www.buymeacoffee.com/davidytan2000) [![GoFundMe](https://img.shields.io/badge/GoFundMe-support%20TQLLM-00B964?logo=gofundme&logoColor=white)](https://gofund.me/0f79d4274)
+Tested on: AMD Radeon RX 6600 (8 GB, PCIe x8), Ryzen 5 5600X3D (6 cores), 48 GB RAM, Windows 11. Model
+Qwen4-35B-A3B UD-IQ4_XS (about 18 GB) with the DFlash2 Q8_0 drafter, 24K context, thinking off, greedy decoding.
 
-[Install](#install-and-run) | [Models](#models) | [Supported hardware](docs/SUPPORTED.md) | [Documentation](docs/README.md) | [Benchmarks](docs/BENCHMARKS.md) | [What's new](CHANGELOG.md)
+| Measure | Start of this fork's speed work | Now | Change |
+| --- | ---: | ---: | ---: |
+| Writing speed, code | 31 tok/s | 62 to 71 tok/s | about 2.1x |
+| Writing speed, prose | not measured | 35 to 39 tok/s | |
+| Reading a new 2,284-token prompt | 99 tok/s | about 190 tok/s | 1.9x |
+| First token of a follow-up message | about 18 s | 0.2 to 0.7 s | 25x or more |
+| GPU time per 8-token verify step | 99 ms | 45 ms | 2.2x |
+| OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
+| OpenCode agent task "atomic ledger update" | 48.0 s | 35.7 s | 1.3x |
 
-Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: short prompts decode at **420 tok/s** on
-code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
-([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
+The first native Windows build wrote 7 to 11 tok/s and read prompts at about 50 tok/s on this PC. For comparison, a
+Qwen4-35B-A3B fine-tune (Q4_K_M) under llama.cpp's Vulkan backend on the same PC wrote 14.9 to 16.8 tok/s.
 
-**New in [3.5.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.5.0)** ([all changes](CHANGELOG.md)): **Muse-Glimmer-1.5-30B** text, **DFlash2** speculative decoding (`-md`, **274 tok/s** code and **203 tok/s** reasoning on one RTX 3090 with byte-identical greedy output; **90.91 %** GPQA Diamond `180/198`; **289 tok/s** on two RTX 3090s), and 50-layer multimodal vision (`--mmproj`) across CUDA (1-GPU & multi-GPU `--split layer` / auto-split, Tensor-Core FlashAttention-2 + INT8 prefill at **2,536 tok/s**, independent `-ctk`/`-ctv` `q8_0`/`q4_0` global NoPE KV up to **1M context** on one 24 GB RTX 3090, Tesla V100 `sm_70` up to 288K context) and Apple Silicon Metal/MLX (M5 NAX `Q4-g64` + `DFlash2`, [guide](docs/models/muse-glimmer-15.md)).
+## What this fork did
 
-<p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.5.0.png" alt="tqLLM 3.5.0" width="860">
-</p>
+The model is about 18 GB; the card has 8 GB. Each of the model's 40 layers has 256 experts and each token uses 8 of
+them, so most tokens need experts that are not on the card, and copying them over an 8 GB/s link was the bottleneck.
+The changes, and what each buys on this hardware:
 
-## Install and run
+| Change | Benefit on an 8 GB AMD card |
+| --- | --- |
+| **Native Windows build** (clang-cl + MSVC, AVX2 CPU kernels, CI that publishes `tqserve.exe`) | runs without WSL or Docker; AVX2 alone about doubled speed over the first build |
+| **Prompt reuse in RAM** (state and attention rows of past prompts kept in 4 GB of system RAM, saved every turn) | follow-ups and agent steps with the same system prompt start in under a second instead of about 18 s |
+| **Layer-major prompt reading** (each layer runs up to four 256-token chunks at once; double-buffered expert copies; GPU commands recorded at load) | each expert crosses PCIe once per prompt instead of once per chunk: prompt reading about 2x faster |
+| **CPU and GPU split each step** (missed experts past the first two a layer run on the CPU with AVX2 while the card runs the ones it holds) | the idle CPU cores replace slow PCIe copies; a third of the CPU threads by default so the desktop stays smooth |
+| **int8 GPU math** (RDNA2 packed int8 dot products for the batch-8 matmuls, faster IQ4_XS and Q4_K expert kernels, attention split across the card) | GPU time per speculative step cut from 99 ms to 45 ms |
+| **Profiling tools** (`TQLLM_DEBUG=profile`, `tqvk-run --profile-verify`, `TQLLM_DEBUG=shader_info` for AMD register and spill data) | shows where each millisecond goes, which is how every change above was chosen |
 
-**Mac** (Apple Silicon, macOS 15 or newer):
+The full explanation, with every measurement and setting:
+**[docs/guides/windows-amd-vulkan.md](docs/guides/windows-amd-vulkan.md)**.
 
-```sh
-curl -fsSL https://tqllm.com/install.sh | bash   # or: brew install turbo-tan/tap/tqllm
-tqllm                                            # starts the server; the first run downloads Qwen3.8-27B
+The int8 paths are not bit-identical to float: on a 315-token greedy reference they agreed on 306 to 309 positions,
+and every difference was at a near-tie between the top two tokens.
+
+## Run it
+
+1. Download `tqllm-windows-vulkan` from the latest successful
+   [windows-vulkan workflow run](https://github.com/sachdevaethan5-prog/tqllm-vulkan/actions/workflows/windows-vulkan.yml) (`tqserve.exe`, `tqvk-run.exe`).
+2. Download the model from [Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-IQ4_XS`, both parts) and
+   the drafter `Qwen4-35B-A3B-DFlash2-Q8_0.gguf` from
+   [YTan2000/Qwen4.0-35B-A3B-TQ](https://huggingface.co/YTan2000/Qwen4.0-35B-A3B-TQ) (`drafters/`). Use an SSD if you
+   can; the model is read once at load.
+3. Start the server:
+
+```powershell
+.\tools\windows\Start-tqLLM.ps1 -ServerPath .\tqserve.exe `
+  -ModelPath D:\models\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf `
+  -DraftPath D:\models\Qwen4-35B-A3B-DFlash2-Q8_0.gguf `
+  -Name qwen4-35b-a3b -Context 24576 -ExpertSlots 60 -WaitForReady
 ```
 
-**Linux** (RTX 30 / 40 / 50 or GB10, driver 580+, Ubuntu 22.04 or newer):
+4. Point any OpenAI-compatible client (OpenCode, T3 Code, Continue, ...) at `http://127.0.0.1:18081/v1`.
 
-```sh
-sudo apt install python3-venv                    # once, on a fresh Ubuntu
-python3 -m venv ~/tqllm && . ~/tqllm/bin/activate
-pip install tqllm
-tqllm serve                                      # downloads Qwen3.8-27B on the first run
-```
+If the display runs on another GPU, pass `-VkDevice N` (the card's index in `vulkaninfo`). System RAM holds the
+whole model (about 18 GB) plus up to 4 GB of kept prompts; 48 GB was tested. Settings for small cards (`TQLLM_VK_EXPERT_SLOTS`, `TQLLM_VK_MISS_UPLOADS`, `TQLLM_VK_THREADS`,
+`TQLLM_VK_PROMPT_CACHE_MB`) are in the [guide](docs/guides/windows-amd-vulkan.md#run-it) and
+[docs/FLAGS.md](docs/FLAGS.md).
 
-Then open [localhost:8086](http://localhost:8086/) to chat, or point your app at `http://localhost:8086/v1`:
+## What limits it now
 
-```sh
-curl http://localhost:8086/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Explain a hash map."}],"max_tokens":128}'
-```
+Copying experts over PCIe (about 8 GB/s), the card's float prompt-reading matmuls, and the CPU half of each step. A
+card with more memory or a full x16 link helps most. Only Qwen4-35B-A3B on the Vulkan backend was tuned and tested
+here; everything else in the tree is upstream tqLLM as forked.
 
-Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Windows](docs/guides/windows.md) | [Mac guide](docs/guides/mac.md)
+## Credits
 
-## Key features
+tqLLM is created by David Y. Tan and licensed under Apache-2.0. This fork keeps tqLLM's [NOTICE](NOTICE) file and its
+credit, as the license requires. If you publish results built on this, please credit tqLLM and tag
+[@coffeecup2020](https://x.com/coffeecup2020) on X, as the upstream project asks
+([policy](AGENTS.md#credit-when-you-build-on-tqllm)).
 
-- **Fast on consumer cards:** custom kernels for RTX 30 / 40 / 50, GB10, Tesla V100 and Apple Silicon, and a Vulkan backend for older AMD cards (RX 580) ([benchmarks](docs/BENCHMARKS.md)). The Docker image and pip wheel cover RTX 30 / 40 / 50 and GB10; Tesla V100 and AMD need a [source build](docs/guides/quickstart.md#native-build).
-- **Big models on small cards:** [TurboQuant and other weight formats](docs/reference/formats.md), MoE experts spill to system RAM, and [long contexts](docs/guides/long-context.md) move older memory off the card.
-- **Speculative decoding:** [DFlash2 and MTP drafters](docs/guides/speculative-decoding.md), with an exact mode (`--exact on`).
-- **Serving:** OpenAI-compatible API, many users at once (`--np`), [two GPUs](docs/guides/multi-gpu.md), and one address in front of several machines ([`--peer`](docs/reference/options.md)).
-- **Built in:** chat page at `/`, [monitor](docs/MONITOR.md) at `/monitor`, image input, [embeddings](docs/guides/embeddings.md).
-- **Coding agents:** `tqllm claude`, `tqllm codex` or `tqllm opencode` ([setup](docs/guides/coding-agents.md)).
+tqLLM itself is built on work from Qwen, ggml/llama.cpp, Google Research, z-lab, Tom Turney, spiritbuun, turboderp
+([ExLlamaV3](https://github.com/turboderp-org/exllamav3)), [@Scoobylolo](https://github.com/Scoobylolo),
+[@Robinlovelace](https://github.com/Robinlovelace), [@fdematos](https://github.com/fdematos) and the contributors
+listed in [Credits](docs/CREDITS.md). Third-party notices remain in [NOTICE](NOTICE). Model weights and third-party
+components keep their own licences.
 
-![Prefill and output rates together in the tqLLM monitor](https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/demos/monitor/completed.png)
-
-## Models
-
-| Model | Runs on | Get it |
-|---|---|---|
-| Qwen4-35B-A3B | RTX 3090, Tesla V100 16 GB (source build), Apple Silicon (MLX MXFP4) | [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (UD-IQ4_XS) |
-| DeepSeek-V4.1-Flash (1017, 1214) | two RTX 3090s + 125 GB RAM (`--split layer`; experts beyond RAM read from NVMe) | GGUF (e.g. Unsloth UD-IQ2_XXS) or EXL3 folder; [guide](docs/models/deepseek41.md) |
-| Qwen3.8-27B | NVIDIA 16 GB and up, GB10, Apple Silicon | downloaded by `tqllm`; [files](https://huggingface.co/YTan2000/Qwen3.8-27B-TQ) |
-| Qwen3.8-Flash-Next (125B MoE) | 24 GB GPU + 64 GB RAM, GB10 | `tqllm serve --flash-next`; [files](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM) |
-| Inkling-2-Mini | NVIDIA 16 GB and up, GB10, Apple Silicon, RX 580 (Vulkan) | [guide](docs/models/inkling2.md) |
-| GLM-5.3-Flash, MiniMax-M3.1-Flash | one GB10 | [guide](docs/guides/gb10-big-moe.md) |
-| Qwen4-35B-A3B FITQ | NVIDIA 24 GB and up, two GPUs with `--split layer` | a `.fitq` file or FITQ folder; [guide](docs/models/qwen4exp-fitq.md) |
-| Gemma 4 E4B / E2B | NVIDIA (RTX 3090 tested) | a GGUF of `gemma-4-E4B-it` or `gemma-4-E2B-it` (Q8_0 tested) |
-| Nemotron-H (Nemotron-3-Nano-30B-A3B) | GB10, NVIDIA 24 GB | a GGUF of the model (Q4_K_M tested) |
-| Muse Glimmer 1.5 30B | 1x / 2x RTX 3090, GB10, Tesla V100 16 GB (source build), Apple Silicon (48 GB tested) | [TQ_XS..TQ_L GGUFs](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ) + DFlash2 (`-md`) + `--mmproj`, HF BF16, or MLX `Q4-g64`; [guide](docs/models/muse-glimmer-15.md) |
-| Muse Glimmer 30B | RTX 3090 | [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF) (UD-Q4_K_XL), TQ3_4S |
-| Nanbeige4.3-3B | RTX 3090, Tesla V100 (source build) | [guide](docs/models/nanbeige.md) |
-
-File formats, GPU memory use and what each check covered: **[Supported models](docs/SUPPORTED.md)**.
-Not sure what fits your card? [Choose a setup](docs/guides/choose-your-setup.md).
-
-## Contribute and credits
-
-Build, test and contribution rules: [CONTRIBUTING.md](CONTRIBUTING.md). Source map: [architecture](docs/ARCHITECTURE.md).
-
-Built on work from Qwen, ggml/llama.cpp, Google Research, z-lab, Tom Turney,
-spiritbuun, turboderp ([ExLlamaV3](https://github.com/turboderp-org/exllamav3): the trellis format and kernels behind
-X3 and our EXL3 support), [@Scoobylolo](https://github.com/Scoobylolo) (the TQV-12, TQT and FNT weight formats with their
-quantisers, and a large part of the Flash-Next and Qwen3.8 engine work: 32 merged pull requests, see
-[Credits](docs/CREDITS.md)), [@Robinlovelace](https://github.com/Robinlovelace) (Robin Lovelace: Qwen4-35B-A3B on 16 GB RTX 5060 Ti cards), [@fdematos](https://github.com/fdematos) (Qwen4 UD-Q8_K_XL with MTP) and the contributors listed in [Credits](docs/CREDITS.md).
-Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
-
-tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the
-[NOTICE](NOTICE) file's credit with your copy. Built something better on tqLLM? Post the credit on X (tag @coffeecup2020); work that drops the credit is not
-merged, listed or supported ([policy](AGENTS.md#credit-when-you-build-on-tqllm)). Model weights and third-party components retain their own licences.
+Support the original project: [tqLLM](https://github.com/turbo-tan/tqllm) |
+[Buy Me a Coffee](https://www.buymeacoffee.com/davidytan2000) | [GoFundMe](https://gofund.me/0f79d4274)
