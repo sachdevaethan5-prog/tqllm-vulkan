@@ -27,6 +27,10 @@ flags:
     kind: user
     default: "2"
     doc: "N: Vulkan qwen4exp decode uploads at most N missed experts a layer per step and runs the rest on the CPU (-1: every miss uploaded, none on the CPU)"
+  - name: TQLLM_VK_PROMPT_CACHE_MB
+    kind: user
+    default: "4096"
+    doc: "MiB: host memory Vulkan qwen4exp keeps prompt prefixes in (their state and attention rows), least recently used dropped first; 0 keeps only the live one"
   - name: TQLLM_VK_THREADS
     kind: user
     default: "auto"

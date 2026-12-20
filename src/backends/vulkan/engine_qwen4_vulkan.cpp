@@ -353,7 +353,7 @@ public:
         }
         plan_slots();
         warm_host_tables();
-        if (keep_prompt_) for (auto & c : checkpoints_) make_prompt_checkpoint(c);
+        if (keep_prompt_) make_prompt_checkpoint(scratch_);
         reset_state();
         stats_on_ = debug_on("profile");
         if (stats_on_ && cpu_miss_) check_cpu_experts();
@@ -367,7 +367,7 @@ public:
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
         if (qsa_) note += ", QSA top-" + std::to_string(budget_) + " beyond " + std::to_string(qwidth_) + " positions";
         if (drafter_) note += ", DFlash2 (" + std::to_string(drafter_->vram_bytes() >> 20) + " MiB)";
-        if (keep_prompt_) note += ", prompt cache (2 x " + std::to_string(checkpoints_[0].state.bytes >> 20) + " MiB host)";
+        if (keep_prompt_) note += ", prompt cache (" + std::to_string(prefix_budget_ >> 20) + " MiB host)";
         if (stats_on_)
             std::cerr << "q4vk: " << note << ", vram " << (dev_.device_bytes() >> 20) << "/" << (dev_.device_heap() >> 20)
                       << " MiB, slot_bytes[0]=" << (L_[0].slot_bytes >> 10) << " KiB\nq4vk memory: " << memory_plan() << "\n";
@@ -404,7 +404,7 @@ public:
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const override {
         if (slot != 0 || !keep_prompt_) return 0;
         uint32_t reused = vk::reusable_prompt_prefix(live_tokens_, prompt);
-        for (const auto & c : checkpoints_) reused = std::max(reused, vk::reusable_prompt_prefix(c.tokens, prompt));
+        for (const auto & e : prefixes_) reused = std::max(reused, vk::reusable_prompt_prefix(e.tokens, prompt));
         return reused;
     }
     uint32_t step_impl(uint32_t token, uint32_t pos, bool sample, float *) {
@@ -571,8 +571,7 @@ public:
                 if (at[c] <= i || at[c] >= P || (c && at[c] == at[0])) continue;
                 prefill_impl(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + at[c]), uint32_t(i));
                 i = at[c];
-                checkpoints_[c].save->run();
-                checkpoints_[c].tokens.assign(prompt.begin(), prompt.begin() + i);
+                save_prefix(prompt, i);
             }
         }
         if (sp_.temperature <= 0.f) {
@@ -957,19 +956,23 @@ private:
     std::vector<uint32_t> stop_ids_;
     bool is_stop(uint32_t t) const { return std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end(); }
     // ---- prompt cache: the state of the last request's tokens (live) and two checkpoints of the recurrent state ----
-    // The K / V rows and indexer blocks are kept by position, so a prefix of what the cache holds needs only the recurrent
-    // state at its end: the GDN conv history and state, the PLE ring, the QSA key rings and the drafter's K / V rings.
-    // Checkpoint 0 ends the prompt's first turn (system prompt and tools: shared by new conversations), checkpoint 1 its last
-    // complete turn (the next request of an agent loop repeats it and rewrites what follows, the reply's template).
+    // A kept prompt prefix: the recurrent state at its end (the GDN conv history and state, the PLE ring, the QSA key rings
+    // and the drafter's K / V rings, through the scratch_ checkpoint's graphs) and the attention rows and indexer blocks of
+    // its positions, in host memory. Restoring one puts back what the card held for that prefix whatever ran since, so
+    // conversations sharing a system prompt, or returning after another one, start from it. Each prompt keeps its first
+    // turn (system prompt and tools) and its last complete turn (what the next request of an agent loop repeats);
+    // least recently used entries go first past prefix_budget_ bytes.
     struct PromptCheckpoint {
         Buffer state;
         std::unique_ptr<Graph> save, restore;
-        std::vector<uint32_t> tokens;
     };
-    void forget_prompt() {
-        live_tokens_.clear();
-        for (auto & c : checkpoints_) c.tokens.clear();
-    }
+    struct PrefixEntry {
+        std::vector<uint32_t> tokens;
+        std::vector<char> state, rows;
+        uint64_t used = 0;
+        size_t bytes() const { return state.size() + rows.size(); }
+    };
+    void forget_prompt() { live_tokens_.clear(); }
     void make_prompt_checkpoint(PromptCheckpoint & c) {
         std::vector<const Buffer *> state;
         for (const auto & L : L_) {
@@ -992,6 +995,48 @@ private:
         c.save->finish();
         c.restore->finish();
     }
+    // the position-indexed rows of positions [0, n): K and V per attention layer, then the indexer blocks they reach
+    template <class F> void prefix_rows(size_t n, F && f) {
+        const size_t kv_row = size_t(kv_heads_) * hd_ * 2, blk_row = size_t(kQsaDim) * 4;
+        const size_t blocks = std::min<size_t>(qblocks_, n / qratio_ + 1);
+        for (auto & L : L_) {
+            if (!L.attention) continue;
+            f(L.kc, n * kv_row);
+            f(L.vc, n * kv_row);
+            if (L.qsa) f(L.ik_blk, blocks * blk_row);
+        }
+    }
+    void save_prefix(const std::vector<uint32_t> & prompt, size_t n) {
+        ++prefix_clock_;
+        for (auto & e : prefixes_)
+            if (e.tokens.size() == n && std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) { e.used = prefix_clock_; return; }
+        PrefixEntry e;
+        e.tokens.assign(prompt.begin(), prompt.begin() + ptrdiff_t(n));
+        e.used = prefix_clock_;
+        scratch_.save->run();
+        const char * st = static_cast<const char *>(scratch_.state.mapped);
+        e.state.assign(st, st + scratch_.state.bytes);
+        size_t rows = 0;
+        prefix_rows(n, [&](const Buffer &, size_t b) { rows += b; });
+        e.rows.resize(rows);
+        size_t at = 0;
+        prefix_rows(n, [&](const Buffer & b, size_t bytes) { dev_.download(b, 0, e.rows.data() + at, bytes); at += bytes; });
+        size_t total = e.bytes();
+        for (const auto & x : prefixes_) total += x.bytes();
+        while (total > prefix_budget_ && !prefixes_.empty()) {
+            auto lru = std::min_element(prefixes_.begin(), prefixes_.end(), [](const auto & x, const auto & y) { return x.used < y.used; });
+            total -= lru->bytes();
+            prefixes_.erase(lru);
+        }
+        if (total <= prefix_budget_) prefixes_.push_back(std::move(e));
+    }
+    void restore_prefix(PrefixEntry & e) {
+        std::memcpy(scratch_.state.mapped, e.state.data(), e.state.size());
+        scratch_.restore->run();
+        size_t at = 0;
+        prefix_rows(e.tokens.size(), [&](const Buffer & b, size_t bytes) { dev_.upload(b, 0, e.rows.data() + at, bytes); at += bytes; });
+        e.used = ++prefix_clock_;
+    }
     // the positions after the prompt's first and last end-of-turn tokens (0: none)
     std::array<size_t, 2> turn_ends(const std::vector<uint32_t> & prompt) const {
         std::array<size_t, 2> at{0, 0};
@@ -1002,21 +1047,19 @@ private:
             }
         return at;
     }
-    // the state for prompt[0, reused): the live tokens when the prompt extends them, else the longest matching checkpoint
+    // the state for prompt[0, reused): the live tokens when the prompt extends them, else the longest kept prefix
     size_t resume_prompt(const std::vector<uint32_t> & prompt) {
         uint32_t reused = keep_prompt_ ? vk::reusable_prompt_prefix(live_tokens_, prompt) : 0;
-        int from = -1;
+        PrefixEntry * from = nullptr;
         if (keep_prompt_)
-            for (size_t c = 0; c < checkpoints_.size(); ++c) {
-                const uint32_t r = vk::reusable_prompt_prefix(checkpoints_[c].tokens, prompt);
-                if (r > reused) { reused = r; from = int(c); }
+            for (auto & e : prefixes_) {
+                const uint32_t r = vk::reusable_prompt_prefix(e.tokens, prompt);
+                if (r > reused) { reused = r; from = &e; }
             }
-        // the positions from `reused` on are rewritten: a checkpoint past them no longer matches the cache
-        for (auto & c : checkpoints_) if (c.tokens.size() > reused) c.tokens.clear();
-        resume_from_ = !reused ? "none" : from < 0 ? "live" : from == 0 ? "first turn" : "last turn";
+        resume_from_ = !reused ? "none" : !from ? "live" : "kept prefix";
         live_tokens_.clear();
         if (!reused) { reset_state(); return 0; }
-        if (from >= 0) checkpoints_[size_t(from)].restore->run();
+        if (from) restore_prefix(*from);
         if (ple_hist_) ple_hist_->assign(std::vector<int32_t>(prompt.begin(), prompt.begin() + reused));
         return reused;
     }
@@ -1090,7 +1133,14 @@ private:
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
     bool keep_prompt_ = true;
-    std::array<PromptCheckpoint, 2> checkpoints_;  // after dev_: its graphs and buffers go first
+    PromptCheckpoint scratch_;  // after dev_: its graphs and buffers go first
+    std::vector<PrefixEntry> prefixes_;
+    uint64_t prefix_clock_ = 0;
+    size_t prefix_budget_ = [] {
+        const char * e = std::getenv("TQLLM_VK_PROMPT_CACHE_MB");
+        const long long mb = e && *e ? std::atoll(e) : 4096;
+        return size_t(std::max(0LL, mb)) << 20;
+    }();
     std::vector<uint32_t> live_tokens_;
     size_t fed_ = 0;  // out_ tokens already in live_tokens_
     const char * resume_from_ = "none";

@@ -14,6 +14,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_VK_EXPERT_SLOTS` | - | N: Vulkan qwen4exp keeps at most N routed experts per layer on the card (default: what the card has left) |  |
 | `TQLLM_VK_MARGIN_MB` | 640 | MiB (64-4096): Vulkan Qwen3 MoE device memory to leave free when sizing the hot expert cache |  |
 | `TQLLM_VK_MISS_UPLOADS` | 2 | N: Vulkan qwen4exp decode uploads at most N missed experts a layer per step and runs the rest on the CPU (-1: every miss uploaded, none on the CPU) |  |
+| `TQLLM_VK_PROMPT_CACHE_MB` | 4096 | MiB: host memory Vulkan qwen4exp keeps prompt prefixes in (their state and attention rows), least recently used dropped first; 0 keeps only the live one |  |
 | `TQLLM_VK_THREADS` | auto | N (1-64): Vulkan Qwen3 MoE host expert threads, and qwen4exp's CPU expert threads (default: half the logical CPUs for Qwen3 and a third for qwen4exp, clamped to 1-6) |  |
 | `TQLLM_MATVEC_RULE` | - | override the matvec kernel rule table (src/formats/weight/matvec_rules.hpp) per format bits: "BITS:KERNEL[:PF],... (KERNEL legacy or split16)", e.g. "3:split16:2,21:legacy" (3 TQ3, 4 TQ4, 14 IQ4N, 21 IQ3) |  |
 | `TQLLM_GLM_EXPERT_SLOTS` | 0 | GLM-5.3-Flash: keep only this many routed experts of every MoE layer resident, in a MixedExpertCache bank (0: the whole expert stack on the device). The experts a token needs are streamed from the GGUF / the packed file, so the tokens do not change; it also turns off the decode CUDA graph |  |
