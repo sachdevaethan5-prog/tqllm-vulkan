@@ -525,6 +525,7 @@ public:
         const auto t1 = std::chrono::steady_clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
         decode_start_ = t1;
+        dec0_ = {t_gpu_ms_, t_route_ms_, t_draft_ms_, t_commit_ms_, t_inj_ms_, double(hits_), double(picks_), double(dec_bytes_)};
         steps_ = 1;
     }
     // the prompt into the state from the longest kept prefix on, checkpoints at the end of its first and last turns, then
@@ -669,7 +670,16 @@ public:
         if (stats_on_)
             std::cerr << "q4vk: decode " << out_.size() << " tokens in "
                       << std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_start_).count() << " s, "
-                      << (steps_ > 0 ? steps_ - 1 : 0) << " rounds\n";
+                      << (steps_ > 0 ? steps_ - 1 : 0) << " rounds";
+        if (stats_on_ && steps_ > 1) {
+            const double rd = double(steps_ - 1), picks = double(picks_) - dec0_[6];
+            std::cerr << " (per round: layers " << (t_gpu_ms_ - dec0_[0]) / rd << " ms, route+upload " << (t_route_ms_ - dec0_[1]) / rd
+                      << " ms, draft " << (t_draft_ms_ - dec0_[2]) / rd << " ms, commit " << (t_commit_ms_ - dec0_[3]) / rd
+                      << " ms, inject " << (t_inj_ms_ - dec0_[4]) / rd << " ms; expert hits "
+                      << (picks > 0 ? 100.0 * (double(hits_) - dec0_[5]) / picks : 0.0) << "%, "
+                      << (double(dec_bytes_) - dec0_[7]) / rd / 1048576.0 << " MiB uploaded)";
+        }
+        if (stats_on_) std::cerr << "\n";
         if (stats) {
             stats[0] = steps_; stats[1] = drafted_; stats[2] = accepted_drafts_;
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - decode_start_).count());
@@ -905,7 +915,8 @@ private:
     int draft_depth_ = 0;
     size_t verify_ple_size_ = 0;
     uint64_t steps_ = 0, drafted_ = 0, accepted_drafts_ = 0, draft_rounds_ = 0;
-    uint64_t prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0;
+    uint64_t prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0, dec_bytes_ = 0;
+    std::array<double, 8> dec0_{};  // the profile counters at decode start
     bool stats_on_ = false;
     double pf_layer_ms_ = 0, pf_upload_ms_ = 0, pf_exp_ms_ = 0;  // batched prefill: layer graphs, expert uploads, expert passes
     size_t pf_bytes_ = 0, pf_passes_ = 0, pf_tokens_ = 0;
@@ -1350,7 +1361,10 @@ private:
                 gs[gi].asg[c] = t * 8u + uint32_t(k);
             }
         }
-        if (!copies.empty()) dev_.upload_batch(L.pool, copies, false);
+        if (!copies.empty()) {
+            dev_.upload_batch(L.pool, copies, false);
+            for (const auto & c : copies) dec_bytes_ += c.bytes;
+        }
         uint32_t * gt = static_cast<uint32_t *>(L.grp_table.mapped);
         for (int i = 0; i < 3; ++i) {
             const auto & pt = L.part[i];
