@@ -1356,7 +1356,8 @@ private:
         const uint8_t * w[3] = {b.gate, b.up, b.down};
         const int cols[3] = {b.hidden, b.hidden, b.ff};
         for (int m = 0; m < 3; ++m) {
-            std::vector<float> x(size_t(cols[m])), row(size_t(cols[m])), y(64);
+            const size_t nc = size_t(cols[m]);
+            std::vector<float> x(nc), row(nc), y(64);
             for (auto & v : x) v = nd(rng);
             cpu::Xq xq;
             cpu::quantize_x(x.data(), cols[m], xq);
