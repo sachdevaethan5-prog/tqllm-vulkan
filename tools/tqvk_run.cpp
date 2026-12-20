@@ -117,7 +117,9 @@ int main(int argc, char ** argv) {
         }
         if (profile_verify) {  // Qwen4: GPU time per kernel of one 8-row speculative verify pass after the prompt
             if (!tqllm::vulkan_qwen4_supported(path)) throw std::invalid_argument("--profile-verify is for Qwen4 Vulkan");
-            auto engine = tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{});
+            tqllm::EngineOptions vopts;
+            vopts.draft_model = draft_path;
+            auto engine = tqllm::make_vulkan_qwen4_engine(path, path, context, 1, vopts);
             for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
             std::vector<uint32_t> blk(8, input.back());
             for (size_t i = 0; i < 8 && i < input.size(); ++i) blk[i] = input[i];

@@ -208,6 +208,27 @@ public:
         return out;
     }
 
+    // GPU time per kernel of one draft graph (the same inputs as draft()), as "name ms" lines
+    std::vector<std::pair<std::string, double>> profile_draft(uint32_t anchor, uint32_t pos0, const EmbedFn & embed,
+                                                              const HeadRecordFn & head_record, const Buffer & logits_buf) {
+        std::vector<uint32_t> blk(block_, mask_id_);
+        blk[0] = anchor;
+        embed(blk, static_cast<float *>(x_host_.mapped));
+        const uint32_t in[4] = {anchor, pos0, block_, 0u};
+        std::memcpy(step_in_.mapped, in, sizeof(in));
+        auto g = record_draft(head_record, logits_buf, true);
+        g->run();
+        const auto & names = g->stamps();
+        const auto t = dev_.timestamps(uint32_t(names.size() + 1));
+        std::vector<std::pair<std::string, double>> out;
+        for (size_t i = 0; i < names.size(); ++i) {
+            const double ms = double(t[i + 1] - t[i]) * dev_.timestamp_ns() / 1e6;
+            auto it = std::find_if(out.begin(), out.end(), [&](const auto & e) { return e.first == names[i]; });
+            if (it == out.end()) out.push_back({names[i], ms}); else it->second += ms;
+        }
+        return out;
+    }
+
 private:
     static constexpr uint32_t kTopkChunks = 64;
     struct Q8Mat { Buffer buf; uint32_t rows = 0, cols = 0, d_word = 0; };
@@ -320,8 +341,9 @@ private:
         return g;
     }
 
-    std::unique_ptr<Graph> record_draft(const HeadRecordFn & head_record, const Buffer & logits_buf) {
+    std::unique_ptr<Graph> record_draft(const HeadRecordFn & head_record, const Buffer & logits_buf, bool stamp = false) {
         auto g = std::make_unique<Graph>(dev_);
+        if (stamp) g->profile();
         const uint32_t H = hidden_, B = block_, qd = heads_ * hd_, kd = kvheads_ * hd_;
         const uint32_t qkv_rows = L_[0].w_qkv.rows;
         g->copy(x_host_, 0, x_, 0, size_t(B) * H * 4);

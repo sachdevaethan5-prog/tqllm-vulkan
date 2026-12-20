@@ -725,6 +725,25 @@ public:
                           sum[idx].first.c_str(), cnt[idx].second, sum[idx].second / 1e3, 100.0 * sum[idx].second / std::max(total, 1.0));
             out += buf;
         }
+        if (drafter_) {
+            auto embed_fn = [&](const std::vector<uint32_t> & toks, float * dst) {
+                for (size_t i = 0; i < toks.size(); ++i)
+                    dequantize_host(embed_type_, emb_base + erb * toks[i], dst + i * size_t(hidden_), hidden_);
+            };
+            auto head_fn = [&](Graph & g, const Buffer & x_in, const Buffer & lout) { matvec_b8(g, head_, x_in, lout, false); };
+            const auto t0 = clk::now();
+            auto d = drafter_->profile_draft(tokens[n - 1], pos0 + n - 1, embed_fn, head_fn, logits_);
+            const double dwall = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            std::sort(d.begin(), d.end(), [](const auto & a, const auto & b) { return a.second > b.second; });
+            double dt = 0;
+            for (const auto & e : d) dt += e.second;
+            std::snprintf(buf, sizeof(buf), "dflash2 draft GPU timestamps: %.2f ms (wall %.2f ms incl. recording)\n", dt, dwall);
+            out += buf;
+            for (const auto & e : d) {
+                std::snprintf(buf, sizeof(buf), "  %-22s %8.2f ms\n", e.first.c_str(), e.second);
+                out += buf;
+            }
+        }
         return out;
     }
     std::string profile_b8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
