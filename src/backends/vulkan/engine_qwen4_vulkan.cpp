@@ -16,6 +16,7 @@
 #include "gguf_mapped.hpp"
 #include "os_file.hpp"
 #include "vk_device.hpp"
+#include "cpu_moe.hpp"
 #include "vk_dflash2.hpp"
 #include "vk_iq.hpp"
 #include "vk_layout.hpp"
@@ -323,11 +324,38 @@ public:
             drafter_->set_tau(0.35f);
             feat_ = banked(feat_all_, feat_b_, B * size_t(drafter_->features()), false);
         }
+        // decode misses on the CPU: each layer's routed experts as the GGUF stores them, the experts' input rows and their
+        // CPU outputs in host memory
+        if (cpu_miss_) {
+            static const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+            for (int l = 0; l < layers_ && cpu_miss_; ++l) {
+                const Layer & L = L_[size_t(l)];
+                const std::string pre = "blk." + std::to_string(l) + ".";
+                cpu::ExpertBank b;
+                b.hidden = hidden_; b.ff = eff_;
+                b.gate_type = L.part[0].type; b.up_type = L.part[1].type; b.down_type = L.part[2].type;
+                b.gate = reinterpret_cast<const uint8_t *>(map_.expert(pre + names[0], 0).data);
+                b.up = reinterpret_cast<const uint8_t *>(map_.expert(pre + names[1], 0).data);
+                b.down = reinterpret_cast<const uint8_t *>(map_.expert(pre + names[2], 0).data);
+                b.gate_bytes = int64_t(L.part[0].bytes); b.up_bytes = int64_t(L.part[1].bytes); b.down_bytes = int64_t(L.part[2].bytes);
+                if (!cpu::expert_bank_supported(b) || topk_ > 8) cpu_miss_ = false;
+                banks_cpu_.push_back(b);
+            }
+        }
+        if (cpu_miss_) {
+            mix_host_ = dev_.host_buffer(size_t(kBatch) * H * 4);
+            ey_cpu_ = dev_.host_buffer(size_t(kBatch) * 8 * H * 4);
+            std::memset(ey_cpu_.mapped, 0, ey_cpu_.bytes);
+            cpu_xq_.resize(kBatch);
+            cpu_hq_.resize(size_t(kBatch) * 8);
+            cpu_gu_.resize(size_t(kBatch) * 8 * 2 * size_t(eff_));
+        }
         plan_slots();
         warm_host_tables();
         if (keep_prompt_) for (auto & c : checkpoints_) make_prompt_checkpoint(c);
         reset_state();
         stats_on_ = debug_on("profile");
+        if (stats_on_ && cpu_miss_) check_cpu_experts();
         {
             const auto tr = std::chrono::steady_clock::now();
             record_bank_graphs();
@@ -526,6 +554,7 @@ public:
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(t1 - t0).count());
         decode_start_ = t1;
         dec0_ = {t_gpu_ms_, t_route_ms_, t_draft_ms_, t_commit_ms_, t_inj_ms_, double(hits_), double(picks_), double(dec_bytes_)};
+        dec_cpu0_ = {t_cpu_ms_, double(cpu_pairs_)};
         steps_ = 1;
     }
     // the prompt into the state from the longest kept prefix on, checkpoints at the end of its first and last turns, then
@@ -677,7 +706,8 @@ public:
                       << " ms, draft " << (t_draft_ms_ - dec0_[2]) / rd << " ms, commit " << (t_commit_ms_ - dec0_[3]) / rd
                       << " ms, inject " << (t_inj_ms_ - dec0_[4]) / rd << " ms; expert hits "
                       << (picks > 0 ? 100.0 * (double(hits_) - dec0_[5]) / picks : 0.0) << "%, "
-                      << (double(dec_bytes_) - dec0_[7]) / rd / 1048576.0 << " MiB uploaded)";
+                      << (double(dec_bytes_) - dec0_[7]) / rd / 1048576.0 << " MiB uploaded, " << (double(cpu_pairs_) - dec_cpu0_[1]) / rd
+                      << " expert rows on the CPU in " << (t_cpu_ms_ - dec_cpu0_[0]) / rd << " ms)";
         }
         if (stats_on_) std::cerr << "\n";
         if (stats) {
@@ -917,6 +947,7 @@ private:
     uint64_t steps_ = 0, drafted_ = 0, accepted_drafts_ = 0, draft_rounds_ = 0;
     uint64_t prefill_us_ = 0, hits_ = 0, picks_ = 0, clock_ = 0, step_calls_ = 0, dec_bytes_ = 0;
     std::array<double, 8> dec0_{};  // the profile counters at decode start
+    std::array<double, 2> dec_cpu0_{};
     bool stats_on_ = false;
     double pf_layer_ms_ = 0, pf_upload_ms_ = 0, pf_exp_ms_ = 0;  // batched prefill: layer graphs, expert uploads, expert passes
     size_t pf_bytes_ = 0, pf_passes_ = 0, pf_tokens_ = 0;
@@ -1032,6 +1063,21 @@ private:
     std::array<std::map<uint32_t, std::vector<std::unique_ptr<Graph>>>, 4> bank_layer_;  // [bank][rows][layer]
     std::map<uint32_t, std::vector<std::unique_ptr<Graph>>> bank_exp_;
     bool banked_prefill_ = !debug_on("prefill_256");
+    // decode / verify (8-token graphs): a layer's missed experts beyond the first miss_uploads_ run on the CPU from the
+    // mapped GGUF instead of crossing PCIe; their rows (ey_cpu_) are copied over ey_ before the next graph's experts
+    // write theirs. TQLLM_VK_MISS_UPLOADS=-1: every miss uploaded (the card computes every expert)
+    int miss_uploads_ = [] {
+        const char * e = std::getenv("TQLLM_VK_MISS_UPLOADS");
+        return e && *e ? std::max(-1, std::atoi(e)) : 1;
+    }();
+    bool cpu_miss_ = miss_uploads_ >= 0;
+    std::vector<cpu::ExpertBank> banks_cpu_;
+    Buffer mix_host_, ey_cpu_;
+    std::unique_ptr<cpu::SpinPool> pool_;
+    std::vector<cpu::Xq> cpu_xq_, cpu_hq_;
+    std::vector<float> cpu_gu_;
+    uint64_t cpu_pairs_ = 0;
+    double t_cpu_ms_ = 0;
     std::unique_ptr<vk::VkDflash2> drafter_;
     Buffer feat_;
     bool keep_prompt_ = true;
@@ -1301,7 +1347,59 @@ private:
     }
 
     // ---- batch routing (up to K = 16 tokens): deduplicates experts across active tokens into groups ----
-    void route_batch(Layer & L, uint32_t n, uint32_t max_groups) {
+    // profile: the CPU expert rows (int8 activations) against the dequantised rows in FP32, one expert of layer 0
+    void check_cpu_experts() {
+        const cpu::ExpertBank & b = banks_cpu_[0];
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        const uint32_t types[3] = {b.gate_type, b.up_type, b.down_type};
+        const uint8_t * w[3] = {b.gate, b.up, b.down};
+        const int cols[3] = {b.hidden, b.hidden, b.ff};
+        for (int m = 0; m < 3; ++m) {
+            std::vector<float> x(size_t(cols[m])), row(size_t(cols[m])), y(64);
+            for (auto & v : x) v = nd(rng);
+            cpu::Xq xq;
+            cpu::quantize_x(x.data(), cols[m], xq);
+            cpu::kq_matvec(types[m], w[m], nullptr, cols[m], xq, 0, 64, y.data());
+            const size_t rb = size_t(cpu::kq_row_bytes(types[m], cols[m]));
+            double err = 0, mag = 0;
+            for (int r = 0; r < 64; ++r) {
+                dequantize_host(types[m], w[m] + size_t(r) * rb, row.data(), cols[m]);
+                double ref = 0;
+                for (int c = 0; c < cols[m]; ++c) ref += double(row[size_t(c)]) * x[size_t(c)];
+                err = std::max(err, std::abs(ref - double(y[size_t(r)])));
+                mag = std::max(mag, std::abs(ref));
+            }
+            std::cerr << "q4vk: CPU expert rows (type " << types[m] << ") max error " << err << " of max " << mag << "\n";
+        }
+    }
+    // ey_cpu_ row t * 8 + k = expert ids[t * 8 + k] (>= 0) of layer L on token t's expert input (mix_host_), unweighted:
+    // moe_sum weighs it as it does the card's rows
+    void cpu_experts(Layer & L, uint32_t n, const int * ids, int pairs) {
+        using clk = std::chrono::steady_clock;
+        const auto t0 = clk::now();
+        if (!pool_) {
+            int threads = std::max(1, std::min(6, int(std::thread::hardware_concurrency()) / 2));
+            if (const char * env = std::getenv("TQLLM_VK_THREADS")) {
+                const int v = std::atoi(env);
+                if (v >= 1 && v <= 64) threads = v;
+            }
+            pool_ = std::make_unique<cpu::SpinPool>(threads);
+        }
+        const cpu::ExpertBank & bank = banks_cpu_[size_t(&L - L_.data())];
+        const int H = hidden_, F = eff_;
+        const float * xm = static_cast<const float *>(mix_host_.mapped);
+        for (uint32_t t = 0; t < n; ++t)
+            for (int k = 0; k < 8; ++k)
+                if (ids[t * 8 + uint32_t(k)] >= 0) { cpu::quantize_x(xm + size_t(t) * H, H, cpu_xq_[t], 256, false); break; }
+        cpu::expert_gate_up_batch(bank, cpu_xq_.data(), ids, int(n), 8, cpu_gu_.data(), *pool_);
+        for (int p = 0; p < int(n) * 8; ++p)
+            if (ids[p] >= 0) cpu::expert_activation(cpu_gu_.data() + size_t(p) * 2 * F, F, cpu_hq_[size_t(p)]);
+        cpu::expert_down_batch(bank, cpu_hq_.data(), ids, int(n), 8, static_cast<float *>(ey_cpu_.mapped), *pool_);
+        cpu_pairs_ += uint64_t(pairs);
+        if (stats_on_) t_cpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    }
+    void route_batch(Layer & L, uint32_t n, uint32_t max_groups, bool cpu_ok = false) {
         const float * rbase = static_cast<const float *>(rlog_.mapped);
         float * wout = static_cast<float *>(L.weights.mapped);
         int picked[kPrefill16][8];
@@ -1328,7 +1426,27 @@ private:
             }
         }
         for (uint32_t t = n; t < kPrefill16; ++t) std::memset(wout + size_t(t) * 16, 0, 16 * sizeof(float));
-        // ensure every unique expert in the active tokens is resident in L.pool
+        // misses past the first miss_uploads_ (the most picked this step first) run on the CPU: on_cpu[e]
+        std::vector<char> on_cpu;
+        int cpu_n = 0;
+        if (cpu_ok) {
+            std::vector<int> cnt(size_t(experts_), 0), miss;
+            for (uint32_t t = 0; t < n; ++t)
+                for (int k = 0; k < topk_; ++k) {
+                    const int e = picked[t][k];
+                    if (L.slot_of[size_t(e)] < 0 && cnt[size_t(e)]++ == 0) miss.push_back(e);
+                }
+            if (int(miss.size()) > miss_uploads_) {
+                std::stable_sort(miss.begin(), miss.end(), [&](int a, int b) {
+                    return cnt[size_t(a)] > cnt[size_t(b)] || (cnt[size_t(a)] == cnt[size_t(b)] && L.freq[size_t(a)] > L.freq[size_t(b)]);
+                });
+                on_cpu.assign(size_t(experts_), 0);
+                for (size_t i = size_t(miss_uploads_); i < miss.size(); ++i) on_cpu[size_t(miss[i])] = 1;
+            }
+        }
+        int cpu_ids[kBatch * 8];
+        std::fill(std::begin(cpu_ids), std::end(cpu_ids), -1);
+        // ensure every unique expert in the active tokens is resident in L.pool (or on the CPU)
         std::vector<vk::Device::CopyOp> copies;
         copies.reserve(384);
         const std::string p = "blk." + std::to_string(&L - L_.data()) + ".";
@@ -1343,7 +1461,11 @@ private:
                 int s = L.slot_of[size_t(e)];
                 ++picks_;
                 if (s >= 0) ++hits_;
-                else {
+                else if (!on_cpu.empty() && on_cpu[size_t(e)]) {
+                    cpu_ids[t * 8 + uint32_t(k)] = e;
+                    ++cpu_n;
+                    continue;
+                } else {
                     s = pick_victim(L);
                     if (L.expert_in[size_t(s)] >= 0) L.slot_of[size_t(L.expert_in[size_t(s)])] = -1;
                     L.expert_in[size_t(s)] = e;
@@ -1365,6 +1487,7 @@ private:
             dev_.upload_batch(L.pool, copies, false);
             for (const auto & c : copies) dec_bytes_ += c.bytes;
         }
+        if (cpu_n) cpu_experts(L, n, cpu_ids, cpu_n);
         uint32_t * gt = static_cast<uint32_t *>(L.grp_table.mapped);
         for (int i = 0; i < 3; ++i) {
             const auto & pt = L.part[i];
@@ -2014,6 +2137,10 @@ private:
             g->barrier();
         } else {
             Layer & P = L_[size_t(l - 1)];
+            if (cpu_miss_ && B == kBatch) {
+                g->copy(ey_cpu_, 0, ey_, 0, size_t(B) * 8 * H * 4);
+                g->barrier();
+            }
             experts_batch(*g, P, 0, mix_, eg_, H, B); g->parallel();
             experts_batch(*g, P, 1, mix_, eu_, H, B);
             g->barrier();
@@ -2064,6 +2191,7 @@ private:
         matvec_batch(*g, L.router, mix_, rlog_, false, B); g->parallel();
         matvec_batch(*g, L.sh_gate, mix_, sg_, false, B); g->parallel();
         matvec_batch(*g, L.sh_up, mix_, su_, false, B);
+        if (cpu_miss_ && B == kBatch) { g->parallel(); g->copy(mix_, 0, mix_host_, 0, size_t(B) * H * 4); }
         g->barrier();
         const uint32_t n = uint32_t(B * sff_);
         g->dispatch(dev_.pipeline("silu_mul"), {sg_, su_}, &n, 4, (n + 63) / 64);
@@ -2116,7 +2244,7 @@ private:
             if (stats_on_) t_gpu_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tg).count();
             if (l < end_l) {
                 const auto tr = stats_on_ ? clk::now() : clk::time_point{};
-                route_batch(L_[size_t(l)], n, B * 8u);
+                route_batch(L_[size_t(l)], n, B * 8u, cpu_miss_ && B == kBatch);
                 if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr).count();
             }
         }

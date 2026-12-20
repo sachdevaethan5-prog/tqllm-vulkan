@@ -17,7 +17,7 @@
 
 namespace tqllm { namespace cpu {
 namespace {
-constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kMXFP4 = 39, kNVFP4 = 40;  // kK4 / kK5 / kK6: cpu_kquant.hpp
+constexpr uint32_t kQ8 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ4XS = 23, kMXFP4 = 39, kNVFP4 = 40;  // kK4 / kK5 / kK6: cpu_kquant.hpp
 
 float h2f(uint16_t h) {
     const uint32_t s = uint32_t(h & 0x8000) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
@@ -103,6 +103,22 @@ float q4k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
         msum += m1 * (s16[4 * jj] + s16[4 * jj + 1]) + m2 * (s16[4 * jj + 2] + s16[4 * jj + 3]);
     }
     return h2f(rd16(b)) * float(isum) - h2f(rd16(b + 2)) * float(msum);
+}
+// IQ4_XS (136 bytes): d, scales_h (2 bits per 32), scales_l (4 bits per 32), qs[128]; value = kvalues[nibble], the low
+// nibbles of qs[16 ib ..] values 0..15 of sub-block ib and the high ones 16..31; scale (6 bits) - 32 per 32 values
+const int8_t kIq4Values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+float iq4xs_block(const uint8_t * b, const int8_t * q, const int16_t *) {
+    const uint16_t sh = rd16(b + 2);
+    const uint8_t * sl = b + 4, * qs = b + 8;
+    int32_t isum = 0;
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = (((sl[ib >> 1] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+        int32_t dot = 0;
+        for (int j = 0; j < 16; ++j)
+            dot += kIq4Values[qs[16 * ib + j] & 0xF] * q[32 * ib + j] + kIq4Values[qs[16 * ib + j] >> 4] * q[32 * ib + 16 + j];
+        isum += ls * dot;
+    }
+    return h2f(rd16(b)) * float(isum);
 }
 // Q5_K (176 bytes): d, dmin, 12 scale bytes, qh[32], qs[128]; code = nibble + 16 * bit (2 jj / 2 jj + 1 of qh[l])
 float q5k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
@@ -365,6 +381,27 @@ __attribute__((target("avx2,fma,f16c"))) inline float q4k_block_avx2(const uint8
     }
     return f16(b) * float(hsum_epi32(acc)) - f16(b + 2) * float(msum);
 }
+__attribute__((target("avx2,fma,f16c"))) inline float iq4xs_block_avx2(const uint8_t * b, const int8_t * q, const int16_t *) {
+    // |value| and its sign per nibble (maddubs takes unsigned weights: the sign moves onto the activation)
+    const __m256i lut_abs = _mm256_setr_epi8(127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113,
+                                             127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113);
+    const __m256i lut_sgn = _mm256_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                             -1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m128i m4 = _mm_set1_epi8(0xF);
+    const uint16_t sh = rd16(b + 2);
+    const uint8_t * sl = b + 4, * qs = b + 8;
+    __m256i acc = _mm256_setzero_si256();
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = (((sl[ib >> 1] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(qs + 16 * ib));
+        const __m256i n = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(v, m4)),
+                                                  _mm_and_si128(_mm_srli_epi16(v, 4), m4), 1);
+        const __m256i wa = _mm256_shuffle_epi8(lut_abs, n), ws = _mm256_shuffle_epi8(lut_sgn, n);
+        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(q + 32 * ib));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(x, ws)), _mm256_set1_epi16(short(ls))));
+    }
+    return f16(b) * float(hsum_epi32(acc));
+}
 __attribute__((target("avx2,fma,f16c"))) inline float q5k_block_avx2(const uint8_t * b, const int8_t * q, const int16_t * s16) {
     const uint8_t * sc = b + 4;
     const __m256i m4 = _mm256_set1_epi8(0xF), m1 = _mm256_set1_epi8(1);
@@ -548,6 +585,7 @@ TQ_KQ_ROWS(q3k_rows_avx2, q3k_block_avx2, 110)
 TQ_KQ_ROWS(q4k_rows_avx2, q4k_block_avx2, 144)
 TQ_KQ_ROWS(q5k_rows_avx2, q5k_block_avx2, 176)
 TQ_KQ_ROWS(q6k_rows_avx2, q6k_block_avx2, 210)
+TQ_KQ_ROWS(iq4xs_rows_avx2, iq4xs_block_avx2, 136)
 // rows [r0, r1) against m activations: each block's codes and scales are unpacked once and dotted with every token;
 // per (row, token) the integer sums are those of the one-token kernel (exact) and the float steps the same, in order
 __attribute__((target("avx2,fma,f16c"))) void q45k_rows_mm_avx2(bool q5, const uint8_t * W, int cols, const Xq * const * x, int m,
@@ -978,6 +1016,7 @@ using BlockFn = float (*)(const uint8_t *, const int8_t *, const int16_t *);
 using KBlockFn = float (*)(const uint8_t *, const uint8_t *, const int8_t *, const int16_t *);
 int block_bytes(uint32_t t) {  // code bytes per 256 values (NVFP4: per 256 too, 4 x 36)
     return t == kQ2K ? 84 : t == kQ3K ? 110 : t == kQ4K ? 144 : t == kQ5K ? 176 : t == kQ6K ? 210 : t == kNVFP4 ? 144 :
+           t == kIQ4XS ? 136 :
            t == kK4 ? 128 : t == kK5 ? 160 : t == kK6 ? 192 : 0;
 }
 int aux_bytes(uint32_t t) { return t == kK4 || t == kK5 ? 16 : t == kK6 ? 20 : 0; }
@@ -1176,7 +1215,8 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int
         }
         return;
     }
-    const BlockFn f = type == kQ2K ? q2k_block : type == kQ3K ? q3k_block : type == kQ4K ? q4k_block : type == kQ5K ? q5k_block : q6k_block;
+    const BlockFn f = type == kQ2K ? q2k_block : type == kQ3K ? q3k_block : type == kQ4K ? q4k_block : type == kQ5K ? q5k_block :
+                      type == kIQ4XS ? iq4xs_block : q6k_block;
     matvec(f, block_bytes(type), W, cols, x, r0, r1, y);
 }
 
@@ -1209,7 +1249,7 @@ void kq_matvec(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
             (type == kK4 ? k4_rows_avx2 : type == kK5 ? k5_rows_avx2 : k6_rows_avx2)(W, aux, cols, x, r0, r1, y);
         } else {
             (type == kQ2K ? q2k_rows_avx2 : type == kQ3K ? q3k_rows_avx2 : type == kQ4K ? q4k_rows_avx2 :
-             type == kQ5K ? q5k_rows_avx2 : q6k_rows_avx2)(W, cols, x, r0, r1, y);
+             type == kQ5K ? q5k_rows_avx2 : type == kIQ4XS ? iq4xs_rows_avx2 : q6k_rows_avx2)(W, cols, x, r0, r1, y);
         }
         return;
     }

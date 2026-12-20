@@ -28,7 +28,7 @@ void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_
 void quantize_x_prepare(Xq & out, int cols, int block = 256, bool pack_mxfp4 = false);
 void quantize_x_range(const float * x, int col0, int len, Xq & out);
 
-// GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),
+// GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, IQ4_XS 23 (kq_matvec / kq_matmul only), MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),
 // NVFP4 40 (ggml's: per 64, 4 UE4M3 scales; no K-quant mins).
 // Engine ids of the native layouts the Q4_K / Q5_K / Q6_K loaders produce (src/formats/weight/kpack.hpp): K4 1003, K5 1010,
 // K6 1011, codes in W and the per-256 header (K4 / K5: the GGUF block's 16 bytes; K6: 16 int8 scales + FP16 d + 2 pad) in
