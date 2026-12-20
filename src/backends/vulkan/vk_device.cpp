@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 namespace tqllm::vk {
 
@@ -103,14 +104,15 @@ Device::Device(int index) {
     check(vkCreateCommandPool(device_, &pci, nullptr, &cmd_pool_), "vkCreateCommandPool");
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     check(vkCreateFence(device_, &fci, nullptr, &fence_), "vkCreateFence");
-    check(vkCreateFence(device_, &fci, nullptr, &batch_fence_), "vkCreateFence(batch)");
+    for (auto & f : batch_fence_) check(vkCreateFence(device_, &fci, nullptr, &f), "vkCreateFence(batch)");
     VkCommandBufferAllocateInfo bcai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    bcai.commandPool = cmd_pool_; bcai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; bcai.commandBufferCount = 1;
-    check(vkAllocateCommandBuffers(device_, &bcai, &batch_cmd_), "vkAllocateCommandBuffers(batch)");
+    bcai.commandPool = cmd_pool_; bcai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; bcai.commandBufferCount = 2;
+    check(vkAllocateCommandBuffers(device_, &bcai, batch_cmd_), "vkAllocateCommandBuffers(batch)");
     VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = kQueries;
     check(vkCreateQueryPool(device_, &qpi, nullptr, &queries_), "vkCreateQueryPool");
     staging_ = host_buffer(kStaging);
+    staging2_ = host_buffer(kStaging);
 }
 
 Device::~Device() {
@@ -124,9 +126,9 @@ Device::~Device() {
         vkDestroyShaderModule(device_, p->module, nullptr);
     }
     vkDestroyQueryPool(device_, queries_, nullptr);
-    vkDestroyFence(device_, batch_fence_, nullptr);
+    for (auto f : batch_fence_) vkDestroyFence(device_, f, nullptr);
     vkDestroyFence(device_, fence_, nullptr);
-    vkFreeCommandBuffers(device_, cmd_pool_, 1, &batch_cmd_);
+    vkFreeCommandBuffers(device_, cmd_pool_, 2, batch_cmd_);
     vkDestroyCommandPool(device_, cmd_pool_, nullptr);
     vkDestroyDevice(device_, nullptr);
     vkDestroyInstance(instance_, nullptr);
@@ -231,11 +233,7 @@ void Device::submit(VkCommandBuffer cmd, bool wait) {
 void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t bytes) {
     if (offset + bytes > dst.bytes) throw std::out_of_range("Vulkan upload past the buffer");
     if (dst.mapped) { std::memcpy(static_cast<char *>(dst.mapped) + offset, src, bytes); return; }
-    if (batch_pending_) {
-        check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
-        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
-        batch_pending_ = false;
-    }
+    wait_batches();
     const char * p = static_cast<const char *>(src);
     for (size_t done = 0; done < bytes;) {
         const size_t n = std::min(kStaging, bytes - done);
@@ -256,42 +254,68 @@ void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, b
         }
         return;
     }
-    if (batch_pending_) {
-        check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
-        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
-        batch_pending_ = false;
-    }
     for (const auto & op : ops) {
         if (op.dst_offset + op.bytes > dst.bytes) throw std::out_of_range("Vulkan upload_batch past the buffer");
     }
+    // two staging buffers in turn: the CPU fills one while the copy out of the other runs; a big fill is split over 4 threads
     std::vector<VkBufferCopy> regions;
     regions.reserve(ops.size());
+    std::vector<const CopyOp *> pend;
+    pend.reserve(ops.size());
     size_t pos = 0;
-    char * st = static_cast<char *>(staging_.mapped);
+    int cur = batch_next_;
+    wait_batch(cur);
+    auto fill = [&]() {
+        if (pend.empty()) return;
+        char * st = static_cast<char *>((cur ? staging2_ : staging_).mapped);
+        size_t total = 0;
+        for (auto * op : pend) total += op->bytes;
+        const unsigned nt = total >= (size_t(8) << 20) ? 4u : 1u;
+        auto work = [&](unsigned k) {
+            // thread k copies bytes [total * k / nt, total * (k + 1) / nt) of the concatenated ops
+            const size_t lo = total * k / nt, hi = total * (k + 1) / nt;
+            size_t at = 0;
+            for (size_t i = 0; i < pend.size() && at < hi; ++i) {
+                const size_t n = pend[i]->bytes, a0 = std::max(lo, at), a1 = std::min(hi, at + n);
+                if (a0 < a1)
+                    std::memcpy(st + regions[i].srcOffset + (a0 - at), static_cast<const char *>(pend[i]->src) + (a0 - at), a1 - a0);
+                at += n;
+            }
+        };
+        if (nt == 1) work(0);
+        else {
+            std::vector<std::thread> th;
+            for (unsigned k = 1; k < nt; ++k) th.emplace_back(work, k);
+            work(0);
+            for (auto & t : th) t.join();
+        }
+    };
     auto flush = [&](bool sync) {
         if (regions.empty()) return;
-        check(vkResetCommandBuffer(batch_cmd_, 0), "vkResetCommandBuffer(batch)");
+        fill();
+        VkCommandBuffer cmd = batch_cmd_[cur];
+        check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(batch)");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(batch_cmd_, &bi), "vkBeginCommandBuffer(batch)");
-        vkCmdCopyBuffer(batch_cmd_, staging_.buffer, dst.buffer, uint32_t(regions.size()), regions.data());
+        check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(batch)");
+        vkCmdCopyBuffer(cmd, (cur ? staging2_ : staging_).buffer, dst.buffer, uint32_t(regions.size()), regions.data());
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(batch_cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-        check(vkEndCommandBuffer(batch_cmd_), "vkEndCommandBuffer(batch)");
+        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(batch)");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &batch_cmd_;
-        check(vkQueueSubmit(queue_, 1, &si, batch_fence_), "vkQueueSubmit(batch)");
-        batch_pending_ = true;
-        if (sync) {
-            check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
-            check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
-            batch_pending_ = false;
-        }
+        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        check(vkQueueSubmit(queue_, 1, &si, batch_fence_[cur]), "vkQueueSubmit(batch)");
+        batch_pending_[cur] = true;
         regions.clear();
+        pend.clear();
         pos = 0;
+        cur ^= 1;
+        batch_next_ = cur;
+        if (sync) wait_batches();
+        else wait_batch(cur);  // the next fill reuses that one
     };
     for (const auto & op : ops) {
         if (!op.bytes) continue;
@@ -300,21 +324,23 @@ void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, b
             upload(dst, op.dst_offset, op.src, op.bytes);
             continue;
         }
-        if (pos + op.bytes > kStaging) flush(true);
-        std::memcpy(st + pos, op.src, op.bytes);
+        if (pos + op.bytes > kStaging) flush(false);
         regions.push_back(VkBufferCopy{pos, dst.base + op.dst_offset, op.bytes});
+        pend.push_back(&op);
         pos += op.bytes;
     }
     flush(wait);
 }
+void Device::wait_batch(int i) {
+    if (!batch_pending_[i]) return;
+    check(wait_fence(device_, batch_fence_[i]), "vkWaitForFences(batch)");
+    check(vkResetFences(device_, 1, &batch_fence_[i]), "vkResetFences(batch)");
+    batch_pending_[i] = false;
+}
 void Device::download(const Buffer & src, size_t offset, void * dst, size_t bytes) {
     if (offset + bytes > src.bytes) throw std::out_of_range("Vulkan download past the buffer");
     if (src.mapped) { std::memcpy(dst, static_cast<const char *>(src.mapped) + offset, bytes); return; }
-    if (batch_pending_) {
-        check(wait_fence(device_, batch_fence_), "vkWaitForFences(batch)");
-        check(vkResetFences(device_, 1, &batch_fence_), "vkResetFences(batch)");
-        batch_pending_ = false;
-    }
+    wait_batches();
     char * p = static_cast<char *>(dst);
     for (size_t done = 0; done < bytes;) {
         const size_t n = std::min(kStaging, bytes - done);

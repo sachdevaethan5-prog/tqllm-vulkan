@@ -116,12 +116,16 @@ private:
     uint32_t family_ = 0, subgroup_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
-    VkCommandBuffer batch_cmd_ = VK_NULL_HANDLE;
-    VkFence batch_fence_ = VK_NULL_HANDLE;
-    bool batch_pending_ = false;
+    // upload_batch's two staging buffers: one fills while the other's copy runs
+    VkCommandBuffer batch_cmd_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkFence batch_fence_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool batch_pending_[2] = {false, false};
+    int batch_next_ = 0;
+    void wait_batch(int i);
+    void wait_batches() { wait_batch(0); wait_batch(1); }
     VkQueryPool queries_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_{};
-    Buffer staging_;
+    Buffer staging_, staging2_;
     std::string name_;
     size_t device_bytes_ = 0;
     double ts_period_ = 1.0;
