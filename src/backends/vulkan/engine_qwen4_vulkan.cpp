@@ -1070,7 +1070,7 @@ private:
     // TQLLM_VK_MISS_UPLOADS=-1: every miss uploaded (the card computes every expert)
     int miss_uploads_ = [] {
         const char * e = std::getenv("TQLLM_VK_MISS_UPLOADS");
-        return e && *e ? std::max(-1, std::atoi(e)) : 1;
+        return e && *e ? std::max(-1, std::atoi(e)) : 2;
     }();
     bool cpu_miss_ = miss_uploads_ >= 0;
     std::vector<cpu::ExpertBank> banks_cpu_;
@@ -1393,12 +1393,14 @@ private:
         std::memset(out, 0, cpu_blk_.bytes);
         if (!cpu_n_) return;
         if (!pool_) {
-            int threads = std::max(1, std::min(6, int(std::thread::hardware_concurrency()) / 2));
+            // a third of the logical CPUs (4 of a 6-core / 12-thread part): the desktop keeps cores of its own, and workers
+            // sleep 300 us after a job instead of spinning through the card's half of every layer
+            int threads = std::max(1, std::min(6, int(std::thread::hardware_concurrency()) / 3));
             if (const char * env = std::getenv("TQLLM_VK_THREADS")) {
                 const int v = std::atoi(env);
                 if (v >= 1 && v <= 64) threads = v;
             }
-            pool_ = std::make_unique<cpu::SpinPool>(threads);
+            pool_ = std::make_unique<cpu::SpinPool>(threads, std::vector<int>{}, 300);
         }
         const cpu::ExpertBank & bank = banks_cpu_[size_t(cpu_layer_ - L_.data())];
         const uint32_t n = cpu_tokens_;
