@@ -2193,8 +2193,10 @@ private:
         experts_batch(*g, L, 0, mix_, eg_, H, B, group_cap(B)); g->parallel();
         experts_batch(*g, L, 1, mix_, eu_, H, B, group_cap(B));
         g->barrier();
-        const uint32_t n = uint32_t(B * 8 * eff_);
-        g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, (n + 63) / 64);
+        // a 2D grid past 65535 workgroups (a dispatch's limit): 1024 tokens x 8 x 512 is 65536
+        const uint32_t n = uint32_t(B * 8 * eff_), groups = (n + 63) / 64;
+        const uint32_t gx = groups <= 65535 ? groups : 32768, gy = (groups + gx - 1) / gx;
+        g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, gx, gy);
         g->barrier();
         experts_batch(*g, L, 2, eg_, ey_, uint32_t(eff_), B, group_cap(B));
         g->finish();
