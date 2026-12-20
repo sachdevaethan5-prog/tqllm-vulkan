@@ -515,10 +515,11 @@ private:
     static constexpr uint32_t kPrefill64 = 64;
     static constexpr uint32_t kPrefill128 = 128;
     static constexpr uint32_t kPrefill = 256;
-    static constexpr uint32_t kMaxGroups = 1024;  // expert groups (<= 16 assignments) of one pass: the table's capacity
-    static constexpr uint32_t kBanks = 4;          // layer-major prefill: up to kBanks x kPrefill tokens per layer pass
+    static constexpr uint32_t kBanks = 8;          // layer-major prefill: up to kBanks x kPrefill tokens per layer pass
+    // expert groups (<= 16 assignments) of one pass of B tokens: B x 8 / 16 full ones plus one partial per expert
+    static constexpr uint32_t group_cap(uint32_t B) { return B / 2 + 256; }
+    static constexpr uint32_t kMaxGroups = group_cap(kBanks * kPrefill);  // the group table's capacity
     // the groups one expert pass of B tokens can need: B * 8 / 16 full groups plus one partial group per expert of the pass
-    static uint32_t group_cap(uint32_t B) { return B > kPrefill ? kMaxGroups : 384u; }
     static constexpr uint32_t kQsaHeads = 4, kQsaDim = 128, kQsaRing = 512;  // ring > kPrefill + ratio: a batch's blocks
     SamplingParams sp_;
     std::mt19937_64 rng_{0};
@@ -606,8 +607,8 @@ private:
     Buffer ple_in_, pk_, pkn_, pqn_, pval_, pgate_, pgn_;
     // layer-major prefill: the banked buffers (all kBanks chunks) and their per-chunk views; graphs per bank and per size
     Buffer hy_all_, res_all_, mix_all_, sd_all_, ey_all_, eg_all_, eu_all_, rlog_all_, feat_all_;
-    std::array<Buffer, 4> hy_b_, res_b_, mix_b_, sd_b_, ey_b_, rlog_b_, feat_b_;
-    std::array<std::map<uint32_t, std::vector<std::unique_ptr<Graph>>>, 4> bank_layer_;  // [bank][rows][layer]
+    std::array<Buffer, kBanks> hy_b_, res_b_, mix_b_, sd_b_, ey_b_, rlog_b_, feat_b_;
+    std::array<std::map<uint32_t, std::vector<std::unique_ptr<Graph>>>, kBanks> bank_layer_;  // [bank][rows][layer]
     std::map<uint32_t, std::vector<std::unique_ptr<Graph>>> bank_exp_;
     bool banked_prefill_ = !debug_on("prefill_256");
     // decode / verify (8-token graphs): a layer's missed experts beyond the first miss_uploads_ run on the CPU from the
