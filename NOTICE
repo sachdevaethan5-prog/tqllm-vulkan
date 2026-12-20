@@ -13,6 +13,10 @@ AGENTS.md, "Credit when you build on tqLLM".
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
+Modified version: this repository is a fork of tqLLM (https://github.com/turbo-tan/tqllm). Its changes (a Windows build
+and Vulkan speed work for 8 GB AMD cards) are listed in docs/guides/windows-amd-vulkan.md; the files they touch are in
+this repository's commit history. All other work is tqLLM's, as stated above.
+
 This product includes third-party code under its own licence:
 
 * third_party/jinja - the Jinja chat-template engine from llama.cpp.

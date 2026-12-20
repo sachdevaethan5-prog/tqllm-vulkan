@@ -7,6 +7,13 @@
 
 # tqLLM
 
+> **This repository is a fork of [tqLLM](https://github.com/turbo-tan/tqllm) by David Y. Tan
+> ([@coffeecup2020](https://x.com/coffeecup2020)).** tqLLM's engine, weight formats, expert cache, decoding methods and
+> everything below this note are the tqLLM project's work, credited in [NOTICE](NOTICE) and used under the Apache
+> License 2.0. This fork adds a Windows build and speed work for the Vulkan backend on 8 GB AMD cards (Qwen4-35B-A3B on an
+> RX 6600): see [docs/guides/windows-amd-vulkan.md](docs/guides/windows-amd-vulkan.md) for what changed and the
+> measurements. For everything else, use and support [the original project](https://github.com/turbo-tan/tqllm).
+
 **Run big open models fast on your own GPU.** One C++ program for NVIDIA (CUDA) and Apple Silicon (Metal): an
 OpenAI-compatible server, a chat page and a live monitor.
 
