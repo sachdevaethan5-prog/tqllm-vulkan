@@ -1,0 +1,126 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Causal gated attention for n tokens at positions pos .. pos + n - 1 (their K / V already in the caches), head dim 256,
+// up to 8 query heads per KV head. One workgroup per (KV head, token) serves the G = heads / kv_heads query heads that
+// share it, so each K / V row is read once for G heads. A tile of 256 positions: thread i scores position i against the G
+// queries; then thread t sums positions (t / 64) * 64 .. + 63 of the tile for dims 4 * (t % 64) .. + 3 of every head,
+// with an online softmax per head. The four partial sums are added at the end. q [n][heads][2 hd] (query, then gate).
+// QSA: token t walks its selection entries (sel row t, qsa_select.glsl) instead of positions 0 .. pos + t.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer KC { uvec4 kc[]; };
+layout(std430, binding = 2) readonly buffer VC { uvec2 vc[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(std430, binding = 4) readonly buffer Step { uint token; uint pos; } s;
+#ifdef QSA
+layout(std430, binding = 5) readonly buffer Sel { uint sel[]; };
+layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride; float scale; uint width, ratio, need_cap; } p;
+#include "qsa_select.glsl"
+#define LAST(qp) (qsa_entries(qp, p.width) - 1u)
+#define POSITION(i) qsa_position(i, last_pos, p.width, p.ratio, tk * p.need_cap)
+#else
+layout(push_constant) uniform Push { uint heads, kv_heads, hd, q_stride; float scale; } p;
+#define LAST(qp) (qp)
+#define POSITION(i) (i)
+#endif
+const uint TILE = 256u, HD = 256u, GMAX = 8u, SGMAX = 64u;
+shared vec4 qs[GMAX * HD / 4u];
+shared float ps[GMAX * TILE];
+shared uint rows[TILE];
+shared float red[GMAX * SGMAX];
+shared vec4 acc_s[GMAX * HD / 4u];
+shared float ls[GMAX];
+void main() {
+    const uint kvh = gl_WorkGroupID.x, tk = gl_WorkGroupID.y, t = gl_LocalInvocationID.x;
+    const uint G = p.heads / p.kv_heads, width = p.kv_heads * HD, koff = kvh * HD;
+    const uint last_pos = s.pos + tk, last = LAST(last_pos);
+    const uint qbase = tk * p.heads * p.q_stride + kvh * G * p.q_stride;
+    for (uint i = t; i < G * HD / 4u; i += 256u) {
+        const uint g = i / (HD / 4u), d = (i % (HD / 4u)) * 4u, at = qbase + g * p.q_stride + d;
+        qs[i] = vec4(q[at], q[at + 1u], q[at + 2u], q[at + 3u]);
+    }
+    const uint w = t / 64u, lane = t % 64u, sgs = gl_NumSubgroups, sg = gl_SubgroupID;
+    float m[GMAX], l[GMAX];
+    vec4 acc[GMAX];
+    for (uint g = 0u; g < GMAX; ++g) { m[g] = -1.0 / 0.0; l[g] = 0.0; acc[g] = vec4(0.0); }
+    barrier();
+    for (uint first = 0u; first <= last; first += TILE) {
+        const uint count = min(TILE, last + 1u - first);
+        // scores of position first + t
+        float sc[GMAX];
+        for (uint g = 0u; g < GMAX; ++g) sc[g] = 0.0;
+        if (t < count) {
+            const uint row = POSITION(first + t) * width + koff;
+            rows[t] = row;
+            for (uint c = 0u; c < HD / 8u; ++c) {
+                const uvec4 k8 = kc[row / 8u + c];
+                const vec4 ka = vec4(unpackHalf2x16(k8.x), unpackHalf2x16(k8.y));
+                const vec4 kb = vec4(unpackHalf2x16(k8.z), unpackHalf2x16(k8.w));
+                for (uint g = 0u; g < GMAX; ++g) {
+                    if (g < G) sc[g] += dot(qs[g * (HD / 4u) + 2u * c], ka) + dot(qs[g * (HD / 4u) + 2u * c + 1u], kb);
+                }
+            }
+        }
+        // the tile's maximum per head
+        for (uint g = 0u; g < GMAX; ++g) {
+            if (g >= G) break;
+            sc[g] = t < count ? sc[g] * p.scale : -1.0 / 0.0;
+            const float v = subgroupMax(sc[g]);
+            if (subgroupElect()) red[g * SGMAX + sg] = v;
+        }
+        barrier();
+        float corr[GMAX];
+        for (uint g = 0u; g < GMAX; ++g) {
+            if (g >= G) break;
+            float v = red[g * SGMAX];
+            for (uint i = 1u; i < sgs; ++i) v = max(v, red[g * SGMAX + i]);
+            const float mt = max(m[g], v);
+            corr[g] = exp(m[g] - mt);
+            m[g] = mt;
+        }
+        barrier();
+        // probabilities and the tile's sum per head
+        for (uint g = 0u; g < GMAX; ++g) {
+            if (g >= G) break;
+            const float e = t < count ? exp(sc[g] - m[g]) : 0.0;
+            ps[g * TILE + t] = e;
+            const float v = subgroupAdd(e);
+            if (subgroupElect()) red[g * SGMAX + sg] = v;
+        }
+        barrier();
+        for (uint g = 0u; g < GMAX; ++g) {
+            if (g >= G) break;
+            float v = 0.0;
+            for (uint i = 0u; i < sgs; ++i) v += red[g * SGMAX + i];
+            l[g] = l[g] * corr[g] + v;
+            acc[g] *= corr[g];
+        }
+        // values: positions w * 64 .. w * 64 + 63 of the tile, dims 4 * lane .. 4 * lane + 3
+        const uint i1 = min(w * 64u + 64u, count);
+        for (uint i = w * 64u; i < i1; ++i) {
+            const uvec2 v2 = vc[rows[i] / 4u + lane];
+            const vec4 v = vec4(unpackHalf2x16(v2.x), unpackHalf2x16(v2.y));
+            for (uint g = 0u; g < GMAX; ++g) {
+                if (g < G) acc[g] = fma(vec4(ps[g * TILE + i]), v, acc[g]);
+            }
+        }
+        barrier();
+    }
+    if (t == 0u) for (uint g = 0u; g < GMAX; ++g) ls[g] = l[g];
+    // add the four position groups' sums
+    for (uint k = 0u; k < 4u; ++k) {
+        if (w == k) {
+            for (uint g = 0u; g < GMAX; ++g) {
+                if (g >= G) break;
+                const uint at = g * (HD / 4u) + lane;
+                acc_s[at] = k == 0u ? acc[g] : acc_s[at] + acc[g];
+            }
+        }
+        barrier();
+    }
+    for (uint i = t; i < G * HD; i += 256u) {
+        const uint g = i / HD, d = i % HD, h = kvh * G + g;
+        o[(tk * p.heads + h) * HD + d] = acc_s[i / 4u][i % 4u] / ls[g] * sigmoid(q[tk * p.heads * p.q_stride + h * p.q_stride + HD + d]);
+    }
+}

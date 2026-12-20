@@ -1840,12 +1840,17 @@ private:
         g.barrier();
         struct { uint32_t heads, kv_heads, hd, q_stride; float scale; } push{
             uint32_t(heads_), uint32_t(kv_heads_), uint32_t(hd_), uint32_t(2 * hd_), 1.f / std::sqrt(float(hd_))};
+        // head dim 256 and up to 8 query heads per KV head: one workgroup per (KV head, token) reads each K / V row once
+        // for the group (attention_gqa); else one per (head, token)
+        const bool gqa = hd_ == 256 && heads_ / kv_heads_ <= 8;
+        const std::string kernel = gqa ? "attention_gqa" : "attention_prefill";
+        const uint32_t gx = uint32_t(gqa ? kv_heads_ : heads_);
         if (L.qsa) {
             struct { uint32_t heads, kv_heads, hd, q_stride; float scale; uint32_t width, ratio, need_cap; } qp{
                 push.heads, push.kv_heads, push.hd, push.q_stride, push.scale, qwidth_, qratio_, qneed_};
-            g.dispatch(dev_.pipeline("attention_prefill_qsa"), {qg_, L.kc, L.vc, ao_, step_in_, isel_}, &qp, sizeof(qp), uint32_t(heads_), B);
+            g.dispatch(dev_.pipeline(kernel + "_qsa"), {qg_, L.kc, L.vc, ao_, step_in_, isel_}, &qp, sizeof(qp), gx, B);
         } else {
-            g.dispatch(dev_.pipeline("attention_prefill"), {qg_, L.kc, L.vc, ao_, step_in_}, &push, sizeof(push), uint32_t(heads_), B);
+            g.dispatch(dev_.pipeline(kernel), {qg_, L.kc, L.vc, ao_, step_in_}, &push, sizeof(push), gx, B);
         }
         g.barrier();
         matvec_batch(g, L.o, ao_, blk_, false, B);

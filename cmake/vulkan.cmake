@@ -56,6 +56,7 @@ set(TQ_VK_SHADERS
   "embed_batch_q8_0|embed_batch|FMT=8|3|8" "embed_batch_q4_k|embed_batch|FMT=12|3|8" "embed_batch_q5_k|embed_batch|FMT=13|3|8"
   "embed_batch_q6_k|embed_batch|FMT=14|3|8" "rope_batch|rope_batch||2|24" "kv_store_batch|kv_store_batch||5|8"
   "gdn_conv_batch|gdn_conv_batch||4|12" "gdn_delta_batch|gdn_delta_batch||7|28" "attention_prefill|attention_prefill||5|20" "attention_prefill_qsa|attention_prefill|QSA=1|6|32"
+  "attention_gqa|attention_gqa||5|20" "attention_gqa_qsa|attention_gqa|QSA=1|6|32"
   "rope_batch_tab|rope_batch|TAB=1|3|24" "rope_tab|rope|TAB=1|3|16"
   "qsa_key_store|qsa|MODE=1|3|36" "qsa_pool|qsa|MODE=2|5|36" "qsa_query|qsa|MODE=3|4|36" "qsa_score|qsa|MODE=4|4|36" "qsa_topk|qsa|MODE=5|3|36"
   "embed_q8_0|embed|FMT=8|3|8" "embed_q4_k|embed|FMT=12|3|8" "embed_q5_k|embed|FMT=13|3|8" "embed_q6_k|embed|FMT=14|3|8"
