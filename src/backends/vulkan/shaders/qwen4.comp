@@ -11,6 +11,7 @@
 // MODE 7 moe_sum   : out[t, j] = sum_k w[t*16+k] * y[(t*8+k), j] + sigmoid(w[t*16+8]) * shared[t, j]   grid ((H+255)/256, K)
 // MODE 8 gdn_out   : per (head, token): o = rmsnorm(o) * weight * sigmoid(z)           grid (vh, K)  p.h=dv, p.c=vh
 // MODE 9 split2    : split [K][a + b] -> a_out [K][a], b_out [K][b]                    grid ((a+b+255)/256, K)  p.h=a, p.c=b
+// MODE 10 add      : o[t, j] += x[t, j]                                                 grid ((H+255)/256, K)
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform Push { uint h, c, n; float eps; } p;
@@ -115,7 +116,11 @@ void main() {
     if (j >= p.h) return;
     const uint wb = t * 16u;
     float sum = 0.0;
-    for (uint k = 0u; k < p.n; ++k) sum += w[wb + k] * y[(t * 8u + k) * p.h + j];
+    // a zero weight's row is not read (an expert computed elsewhere leaves its row as it was)
+    for (uint k = 0u; k < p.n; ++k) {
+        const float wk = w[wb + k];
+        if (wk != 0.0) sum += wk * y[(t * 8u + k) * p.h + j];
+    }
     o[t * p.h + j] = sum + shared_out[t * p.h + j] / (1.0 + exp(-w[wb + 8u]));
 }
 #elif MODE == 8
@@ -144,5 +149,12 @@ void main() {
     const float v = src[t * ab + j];
     if (j < p.h) dst_a[t * p.h + j] = v;
     else dst_b[t * p.c + (j - p.h)] = v;
+}
+#elif MODE == 10
+layout(std430, binding = 0) buffer O { float o[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+void main() {
+    const uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    if (j < p.h) o[t * p.h + j] += x[t * p.h + j];
 }
 #endif
