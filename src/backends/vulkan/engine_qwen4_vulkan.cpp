@@ -1371,10 +1371,10 @@ private:
         const uint32_t acc = accumulate ? 1u : 0u;
         auto groups2 = [](uint32_t groups, uint32_t & gx, uint32_t & gy) { gx = groups <= 65535 ? groups : 32768; gy = (groups + gx - 1) / gx; };
         uint32_t gx, gy;
-        if (m.type == GGML_Q6_K) {
-            groups2((m.rows + 1) / 2, gx, gy);
+        if (m.type == GGML_Q6_K) {  // 32 rows a workgroup on one shared activation tile (matmul8.comp FMT 14)
+            groups2((m.rows + 31) / 32, gx, gy);
             const uint32_t push[5] = {m.cols, m.rows, m.scales_word, m.d_word, acc};
-            g.dispatch(dev_.pipeline("mvq6_r2_q8"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
+            g.dispatch(dev_.pipeline("b8_q6_k"), {m.buf, in, out, m.buf}, push, sizeof(push), gx, gy);
             return;
         }
         if (m.type == GGML_Q8_0) {

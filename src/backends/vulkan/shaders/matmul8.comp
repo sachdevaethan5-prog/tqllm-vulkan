@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Batched 8-token quantized matmul Y[q][row] (+)= W[row] . X[q] (q = 0..7) for Q8_0 (FMT 8), Q4_K (FMT 12),
-// Q5_K (FMT 13), and IQ4_XS (FMT 23). Workgroup = (8, 32): 32 output rows share an 8 KB LDS tile of 8 x 256 activations
+// Q5_K (FMT 13), Q6_K in the split layout of vk_layout.hpp (FMT 14) and IQ4_XS (FMT 23). Workgroup = (8, 32): 32 output rows share an 8 KB LDS tile of 8 x 256 activations
 // (zero bank conflicts via (kh * 8 + lx) swizzle), and each thread holds 8 scalar accumulators (a0..a7) in VGPRs so
 // GCN / Polaris10 stays spill-free at high wave occupancy.
 #include "common.glsl"
@@ -9,11 +9,13 @@ layout(local_size_x = 8, local_size_y = 32) in;
 layout(std430, binding = 0) readonly buffer W { uint w32[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) buffer Y { float y[]; };
-#if FMT == 8 || FMT == 12 || FMT == 13
+#if FMT == 8 || FMT == 12 || FMT == 13 || FMT == 14
 layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };
 #endif
 #if FMT == 8
 layout(push_constant) uniform Push { uint cols, rows, d_word, accumulate; } p;
+#elif FMT == 14
+layout(push_constant) uniform Push { uint cols, rows, scales_word, d_word, accumulate; } p;
 #else
 layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate; } p;
 #endif
@@ -51,6 +53,13 @@ vec4 hbit(uint u, uint bit) {
     return vec4((u >> bit) & 1u, (u >> (bit + 8u)) & 1u, (u >> (bit + 16u)) & 1u, (u >> (bit + 24u)) & 1u) * 16.0;
 }
 #endif
+#elif FMT == 14
+// four 6-bit codes (one byte of ql / qh each) minus 32: low or high nibble of ql, two bits of qh at hshift
+vec4 q6code(uint l, uint lshift, uint h, uint hshift) {
+    return vec4(((l >> lshift) & 0xfu) | (((h >> hshift) & 3u) << 4), ((l >> (lshift + 8u)) & 0xfu) | (((h >> (hshift + 8u)) & 3u) << 4),
+                ((l >> (lshift + 16u)) & 0xfu) | (((h >> (hshift + 16u)) & 3u) << 4),
+                ((l >> (lshift + 24u)) & 0xfu) | (((h >> (hshift + 24u)) & 3u) << 4)) - 32.0;
+}
 #elif FMT == 23
 const float KV4[16] = float[16](
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
@@ -158,6 +167,40 @@ void main() {
         a5 += dm.x * (s0 * lo5 + s1 * hi5) - dm.y * (m0 * ssl[5][lx] + m1 * ssh[5][lx]);
         a6 += dm.x * (s0 * lo6 + s1 * hi6) - dm.y * (m0 * ssl[6][lx] + m1 * ssh[6][lx]);
         a7 += dm.x * (s0 * lo7 + s1 * hi7) - dm.y * (m0 * ssl[7][lx] + m1 * ssh[7][lx]);
+        barrier();
+    }
+#elif FMT == 14
+    // Q6_K block of 256 columns: half n = lx >> 2 (columns 128n ..), lane sub = lx & 3 takes l = 8 sub .. 8 sub + 7 of each
+    // quarter j (columns 128n + 32j + l): ql bytes 64n + l (j = 0, 2: low / high nibble) and 64n + 32 + l (j = 1, 3),
+    // qh byte 32n + l (bits 2j), scale 8n + l / 16 + 2j (ggml's dequantize_row_q6_K order)
+    const uint tiles = p.cols / 256u;
+    const uint n = lx >> 2, sub = lx & 3u, is = sub >> 1;
+    for (uint b = 0u; b < tiles; ++b) {
+        const uint c0 = tid & 63u, q0_ld = tid >> 6;
+        const uint gc0 = b * 64u + c0;
+        sx[q0_ld][c0] = x4[q0_ld * cols4 + gc0];
+        sx[q0_ld + 4u][c0] = x4[(q0_ld + 4u) * cols4 + gc0];
+        barrier();
+        const uint blk = rsafe * tiles + b, qb = blk * 48u;
+        const uint la0 = w32[qb + 16u * n + 2u * sub], la1 = w32[qb + 16u * n + 2u * sub + 1u];
+        const uint lb0 = w32[qb + 16u * n + 8u + 2u * sub], lb1 = w32[qb + 16u * n + 8u + 2u * sub + 1u];
+        const uint h0 = w32[qb + 32u + 8u * n + 2u * sub], h1 = w32[qb + 32u + 8u * n + 2u * sub + 1u];
+        const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
+        const uint sw0 = w32[p.scales_word + blk * 4u + 2u * n], sw1 = w32[p.scales_word + blk * 4u + 2u * n + 1u];
+        const float s0 = d * float(bitfieldExtract(int(sw0), int(8u * is), 8));
+        const float s1 = d * float(bitfieldExtract(int(sw0), int(8u * (is + 2u)), 8));
+        const float s2 = d * float(bitfieldExtract(int(sw1), int(8u * is), 8));
+        const float s3 = d * float(bitfieldExtract(int(sw1), int(8u * (is + 2u)), 8));
+        const vec4 w00 = q6code(la0, 0u, h0, 0u), w01 = q6code(la1, 0u, h1, 0u);
+        const vec4 w10 = q6code(lb0, 0u, h0, 2u), w11 = q6code(lb1, 0u, h1, 2u);
+        const vec4 w20 = q6code(la0, 4u, h0, 4u), w21 = q6code(la1, 4u, h1, 4u);
+        const vec4 w30 = q6code(lb0, 4u, h0, 6u), w31 = q6code(lb1, 4u, h1, 6u);
+        const uint i0 = 32u * n + 2u * sub, i1 = i0 + 8u, i2 = i0 + 16u, i3 = i0 + 24u;
+#define Q6ROW(qn) (s0 * (dot(w00, sx[qn][i0]) + dot(w01, sx[qn][i0 + 1u])) + s1 * (dot(w10, sx[qn][i1]) + dot(w11, sx[qn][i1 + 1u])) + \
+                   s2 * (dot(w20, sx[qn][i2]) + dot(w21, sx[qn][i2 + 1u])) + s3 * (dot(w30, sx[qn][i3]) + dot(w31, sx[qn][i3 + 1u])))
+        a0 += Q6ROW(0); a1 += Q6ROW(1); a2 += Q6ROW(2); a3 += Q6ROW(3);
+        a4 += Q6ROW(4); a5 += Q6ROW(5); a6 += Q6ROW(6); a7 += Q6ROW(7);
+#undef Q6ROW
         barrier();
     }
 #elif FMT == 23
