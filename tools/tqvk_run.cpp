@@ -47,7 +47,7 @@ int main(int argc, char ** argv) {
         std::string path, prompt, force_path, verify_path, verify8_path, draft_path;
         uint32_t max_tokens = 64, context = 4096, repeats = 1;
         int draft_depth = 0;
-        bool prompt_lookup = false, raw = false, ids = false, ignore_eos = false, profile = false, profile_prefill = false, moe_times = false;
+        bool prompt_lookup = false, raw = false, ids = false, ignore_eos = false, profile = false, profile_prefill = false, profile_verify = false, moe_times = false;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             auto value = [&]() -> std::string {
@@ -71,6 +71,7 @@ int main(int argc, char ** argv) {
             else if (arg == "--verify-eight") verify8_path = value();
             else if (arg == "--profile") profile = true;
             else if (arg == "--profile-prefill") profile_prefill = true;
+            else if (arg == "--profile-verify") profile_verify = true;
             else if (arg == "--draft-model" || arg == "-md") draft_path = value();
             else if (arg == "--draft-depth") draft_depth = std::stoi(value());
             else if (arg == "--repeats") repeats = uint32_t(std::stoul(value()));
@@ -112,6 +113,15 @@ int main(int argc, char ** argv) {
             } else {
                 std::cout << tqllm::vulkan_profile_prefill(*engine, input);
             }
+            return 0;
+        }
+        if (profile_verify) {  // Qwen4: GPU time per kernel of one 8-row speculative verify pass after the prompt
+            if (!tqllm::vulkan_qwen4_supported(path)) throw std::invalid_argument("--profile-verify is for Qwen4 Vulkan");
+            auto engine = tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{});
+            for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
+            std::vector<uint32_t> blk(8, input.back());
+            for (size_t i = 0; i < 8 && i < input.size(); ++i) blk[i] = input[i];
+            for (int rep = 0; rep < 3; ++rep) std::cout << tqllm::vulkan_qwen4_profile_v8(*engine, blk, uint32_t(input.size()));
             return 0;
         }
         if (profile) {  // GPU time per kernel of one decode step after the prompt

@@ -14,6 +14,7 @@
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
+#include "os_file.hpp"
 #include "vk_device.hpp"
 #include "vk_dflash2.hpp"
 #include "vk_iq.hpp"
@@ -301,6 +302,7 @@ public:
             feat_ = dev_.device_buffer(B * size_t(drafter_->features()) * 4);
         }
         plan_slots();
+        warm_host_tables();
         reset_state();
         stats_on_ = debug_on("profile");
         note = "Vulkan " + dev_.name() + ", experts on the card (" + std::to_string(L_[0].slots) + " slots / layer)";
@@ -668,6 +670,63 @@ public:
         }
         return out;
     }
+    // GPU time per kernel and host wall time of one speculative verify pass (8 rows, rollback snapshots on), after the prompt
+    std::string profile_v8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
+        using clk = std::chrono::steady_clock;
+        const uint32_t B = kBatch, n = uint32_t(std::min<size_t>(B, tokens.size()));
+        const uint32_t in[4] = {tokens[0], pos0, B, 0u};
+        std::memcpy(step_in_.mapped, in, sizeof(in));
+        const char * emb_base = map_.tensor("token_embd.weight").data;
+        const size_t erb = row_bytes(embed_type_, uint32_t(hidden_));
+        float * eout = static_cast<float *>(emb_in_.mapped);
+        for (uint32_t t = 0; t < B; ++t)
+            dequantize_host(embed_type_, emb_base + erb * tokens[t < n ? t : n - 1], eout + size_t(t) * hidden_, hidden_);
+        if (ple_hist_) {
+            std::vector<int32_t> rows, last;
+            for (uint32_t t = 0; t < B; ++t) {
+                if (t < n) last = ple_hist_->append(int32_t(tokens[t]));
+                rows.insert(rows.end(), last.begin(), last.end());
+            }
+            dequant_ple_rows(rows, static_cast<float *>(ple_in_.mapped));
+        }
+        std::vector<std::pair<std::string, double>> sum;
+        std::vector<std::pair<std::string, uint32_t>> cnt;
+        double total = 0, wall = 0, route_ms = 0;
+        const uint64_t hits0 = hits_, picks0 = picks_;
+        for (int l = 0; l <= layers_; ++l) {
+            auto g = record_batch(l, B, true, true);
+            const auto t0 = clk::now();
+            g->run();
+            wall += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            const auto & names = g->stamps();
+            const auto t = dev_.timestamps(uint32_t(names.size() + 1));
+            for (size_t i = 0; i < names.size(); ++i) {
+                const double us = double(t[i + 1] - t[i]) * dev_.timestamp_ns() / 1e3;
+                total += us;
+                auto it = std::find_if(sum.begin(), sum.end(), [&](const auto & e) { return e.first == names[i]; });
+                if (it == sum.end()) { sum.push_back({names[i], us}); cnt.push_back({names[i], 1}); }
+                else { it->second += us; cnt[size_t(it - sum.begin())].second += 1; }
+            }
+            if (l < layers_) {
+                const auto r0 = clk::now();
+                route_batch(L_[size_t(l)], n, B * 8u);
+                route_ms += std::chrono::duration<double, std::milli>(clk::now() - r0).count();
+            }
+        }
+        std::vector<size_t> ord(sum.size());
+        std::iota(ord.begin(), ord.end(), 0);
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return sum[a].second > sum[b].second; });
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "qwen4 verify-8 GPU timestamps: %.2f ms, graph wall %.2f ms, route+upload %.2f ms, hit %.1f%%\n",
+                      total / 1e3, wall, route_ms, picks_ > picks0 ? 100.0 * double(hits_ - hits0) / double(picks_ - picks0) : 0.0);
+        std::string out = buf;
+        for (size_t idx : ord) {
+            std::snprintf(buf, sizeof(buf), "  %-22s %4u calls  %8.2f ms (%5.1f%%)\n",
+                          sum[idx].first.c_str(), cnt[idx].second, sum[idx].second / 1e3, 100.0 * sum[idx].second / std::max(total, 1.0));
+            out += buf;
+        }
+        return out;
+    }
     std::string profile_b8(const std::vector<uint32_t> & tokens, uint32_t pos0) {
         const uint32_t B = kPrefill;
         const uint32_t in[4] = {tokens[0], pos0, B, 0u};
@@ -907,6 +966,34 @@ private:
         for (auto & L : L_)
             if (!L.attention) { dev_.fill_zero(L.hist); dev_.fill_zero(L.state); }
         if (ple_hist_) ple_hist_->reset();
+    }
+
+    // The n-gram table and the routed experts stay in the mapped files and are read on the decode path (n-gram rows every
+    // token, a missed expert's three slices at the routing readback). Read them once at load when the RAM holds them, so
+    // those reads hit the page cache instead of the disk: without madvise (Windows) a cold table on a hard disk costs
+    // 131 ms a token in row faults (RX 6600, Qwen4-35B-A3B UD-IQ4_XS on an HDD; 0.04 ms once cached).
+    void warm_host_tables() {
+        std::vector<std::pair<const MappedGguf *, std::string>> list;
+        if (ngram_) list.push_back({ngram_map_ ? ngram_map_.get() : &map_, "per_layer_token_embd.weight"});
+        const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        for (int l = 0; l < layers_; ++l)
+            for (const char * n : names) {
+                const std::string t = "blk." + std::to_string(l) + "." + n;
+                if (map_.file().tensors.count(t)) list.push_back({&map_, t});
+            }
+        size_t want = 0;
+        for (const auto & [m, t] : list) want += m->tensor(t).size;
+        const size_t avail = os::available_ram_bytes(), keep = size_t(4) << 30;
+        if (avail < want + keep) {
+            std::cerr << "q4vk: " << (want >> 20) << " MiB of n-gram table and experts left on disk (" << (avail >> 20)
+                      << " MiB RAM available); the first tokens read them from the disk\n";
+            return;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t done = 0;
+        for (const auto & [m, t] : list) done += m->warm_tensor(t, 2);
+        std::cerr << "q4vk: read " << (done >> 20) << " MiB of n-gram table and experts into the page cache in "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
     }
 
     // ---- PLE sorted-LBA parallel NCQ prefetch + host dequant ----
@@ -1934,4 +2021,5 @@ std::vector<float> vulkan_qwen4_last_logits(Engine & engine) { return dynamic_ca
 double vulkan_qwen4_hit_rate(Engine & engine) { return dynamic_cast<VulkanQwen4 &>(engine).hit_rate(); }
 std::string vulkan_qwen4_profile(Engine & engine, uint32_t token, uint32_t pos) { return dynamic_cast<VulkanQwen4 &>(engine).profile(token, pos); }
 std::string vulkan_qwen4_profile_b8(Engine & engine, const std::vector<uint32_t> & tokens, uint32_t pos) { return dynamic_cast<VulkanQwen4 &>(engine).profile_b8(tokens, pos); }
+std::string vulkan_qwen4_profile_v8(Engine & engine, const std::vector<uint32_t> & tokens, uint32_t pos) { return dynamic_cast<VulkanQwen4 &>(engine).profile_v8(tokens, pos); }
 }  // namespace tqllm
