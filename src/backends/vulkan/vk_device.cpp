@@ -304,6 +304,9 @@ void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, b
     wait_batch(cur);
     auto fill = [&]() {
         if (pend.empty()) return;
+        const auto f0 = std::chrono::steady_clock::now();
+        struct Timed { const std::chrono::steady_clock::time_point & t; double & ms;
+            ~Timed() { ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); } } timed{f0, fill_ms_};
         char * st = static_cast<char *>((cur ? staging2_ : staging_).mapped);
         size_t total = 0;
         for (auto * op : pend) total += op->bytes;

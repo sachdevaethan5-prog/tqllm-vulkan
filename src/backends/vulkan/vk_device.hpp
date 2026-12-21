@@ -115,6 +115,8 @@ public:
     size_t device_bytes() const { return device_bytes_; }  // device-local bytes allocated by this process
     size_t device_heap() const;                             // the largest device-local heap
     double timestamp_ns() const { return ts_period_; }
+    // milliseconds upload_batch spent copying into its staging buffers (the CPU side of an upload), since the last call
+    double take_fill_ms() { const double v = fill_ms_; fill_ms_ = 0; return v; }
     std::vector<uint64_t> timestamps(uint32_t count);
 private:
     friend class Graph;
@@ -138,6 +140,7 @@ private:
     Buffer staging_, staging2_;
     std::string name_;
     size_t device_bytes_ = 0;
+    double fill_ms_ = 0;
     double ts_period_ = 1.0;
     std::vector<std::unique_ptr<Pipeline>> pipelines_;
     std::vector<Buffer> live_;  // every buffer not yet released, freed with the device

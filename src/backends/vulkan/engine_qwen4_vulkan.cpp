@@ -134,6 +134,7 @@ void VulkanQwen4::commit_impl(int keep) {
 }
 
 void VulkanQwen4::begin_prompt(const std::vector<uint32_t> & prompt) {
+    dev_.take_fill_ms();  // the profile's staging time counts this prompt's uploads only
     begin_t0_ = std::chrono::steady_clock::now();
     const size_t P = prompt.size();
     size_t i = resume_prompt(prompt);
@@ -186,8 +187,8 @@ void VulkanQwen4::begin_prompt(const std::vector<uint32_t> & prompt) {
         std::cerr << "q4vk: prompt " << P << " tokens, " << reused << " reused (" << resume_from_ << "), prefill "
                   << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin_t0_).count() << " ms";
     if (stats_on_ && pf_tokens_) {
-        std::cerr << " (batched " << pf_tokens_ << " tok: layers " << pf_layer_ms_ << " ms, expert upload " << pf_upload_ms_
-                  << " ms for " << (pf_bytes_ >> 20) << " MiB, expert passes " << pf_exp_ms_ << " ms in " << pf_passes_ << ")";
+        std::cerr << " (batched " << pf_tokens_ << " tok: layers " << pf_layer_ms_ << " ms, expert upload " << pf_upload_ms_ << " ms (staging copies " << dev_.take_fill_ms()
+                  << " ms) for " << (pf_bytes_ >> 20) << " MiB, expert passes " << pf_exp_ms_ << " ms in " << pf_passes_ << ")";
         pf_layer_ms_ = pf_upload_ms_ = pf_exp_ms_ = 0;
         pf_bytes_ = pf_passes_ = pf_tokens_ = 0;
     }
