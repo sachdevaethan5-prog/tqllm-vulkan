@@ -16,7 +16,7 @@ changed, why, and what each change buys on this class of hardware.
 | OS | Windows 11 | upstream tqLLM had no native Windows build for this engine |
 
 The model file (UD-IQ4_XS) is about 18 GB. Each of its 40 layers has 256 experts and each token uses 8 of them. On an
-8 GB card only about 60 experts a layer fit next to the rest of the model and a 24K-token context, so most tokens need
+8 GB card only about 58 to 60 experts a layer fit next to the rest of the model and a 24K-token context, so most tokens need
 experts that are not on the card. Copying them over an 8 GB/s link is what made the first Windows build slow: about
 7 to 11 tokens a second when writing and about 50 tokens a second when reading a prompt.
 
@@ -44,7 +44,7 @@ agent use.
 
 ### 3. Faster prompt reading on a small card
 
-- The prompt is processed one layer at a time over up to four 256-token chunks, so each layer's experts are copied to
+- The prompt is processed one layer at a time over up to eight 256-token chunks (2048 tokens), so each layer's experts are copied to
   the card once for the whole prompt instead of once per chunk. The short leftover chunks join the same pass, and all
   the GPU command lists are recorded once at load.
 - Attention over a batch runs one workgroup per KV head and token.
@@ -96,7 +96,7 @@ on this card (840 vs 814 ms of GPU time per 256 tokens), so it is not included.
 ## Results
 
 Same PC (RX 6600 8 GB, Ryzen 5 5600X3D, 48 GB RAM), Qwen4-35B-A3B UD-IQ4_XS with the DFlash2 Q8_0 drafter, 24K context,
-60 expert slots a layer, thinking off, greedy decoding.
+60 expert slots a layer (58 since the 2048-token prompt passes), thinking off, greedy decoding.
 
 | Measure | Start of the speed work | Now | Change |
 | --- | ---: | ---: | ---: |
@@ -134,7 +134,7 @@ first; a faster disk only helps the first load.
 .\tools\windows\Start-tqLLM.ps1 -ServerPath .\tqserve.exe `
   -ModelPath D:\models\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf `
   -DraftPath D:\models\Qwen4-35B-A3B-DFlash2-Q8_0.gguf `
-  -Name qwen4-35b-a3b -Context 24576 -ExpertSlots 60 -WaitForReady
+  -Name qwen4-35b-a3b -Context 24576 -ExpertSlots 58 -WaitForReady
 ```
 
 `-VkDevice` picks the Vulkan device (vulkaninfo order) when the display runs on another card. Point any
@@ -142,7 +142,7 @@ OpenAI-compatible client (OpenCode, T3 Code, Continue, ...) at `http://127.0.0.1
 
 Settings that matter on an 8 GB card:
 
-- `TQLLM_VK_EXPERT_SLOTS`: experts kept on the card per layer. 60 leaves room for a 24K context on 8 GB.
+- `TQLLM_VK_EXPERT_SLOTS`: experts kept on the card per layer. 58 leaves room for a 24K context, the drafter and the 2048-token prompt passes on 8 GB (Windows lets a process use about 7.3 of the 8 GB).
 - `TQLLM_VK_MISS_UPLOADS`: missed experts copied to the card per layer per step (default 2); the rest run on the CPU.
 - `TQLLM_VK_THREADS`: CPU expert threads. Default is a third of the logical CPUs so the desktop stays smooth.
 - `TQLLM_VK_PROMPT_CACHE_MB`: RAM kept for reusable prompts (default 4096).

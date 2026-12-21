@@ -37,7 +37,7 @@ The changes, and what each buys on this hardware:
 | --- | --- |
 | **Native Windows build** (clang-cl + MSVC, AVX2 CPU kernels, CI that publishes `tqserve.exe`) | runs without WSL or Docker; AVX2 alone about doubled speed over the first build |
 | **Prompt reuse in RAM** (state and attention rows of past prompts kept in 4 GB of system RAM, saved every turn) | follow-ups and agent steps with the same system prompt start in under a second instead of about 18 s |
-| **Layer-major prompt reading** (each layer runs up to four 256-token chunks at once; double-buffered expert copies; GPU commands recorded at load) | each expert crosses PCIe once per prompt instead of once per chunk: prompt reading about 2x faster |
+| **Layer-major prompt reading** (each layer runs up to eight 256-token chunks (2048 tokens) at once; double-buffered expert copies; GPU commands recorded at load) | each expert crosses PCIe once per prompt instead of once per chunk: prompt reading about 2x faster |
 | **CPU and GPU split each step** (missed experts past the first two a layer run on the CPU with AVX2 while the card runs the ones it holds) | the idle CPU cores replace slow PCIe copies; a third of the CPU threads by default so the desktop stays smooth |
 | **int8 GPU math** (RDNA2 packed int8 dot products for the batch-8 matmuls, faster IQ4_XS and Q4_K expert kernels, attention split across the card) | GPU time per speculative step cut from 99 ms to 45 ms |
 | **Profiling tools** (`TQLLM_DEBUG=profile`, `tqvk-run --profile-verify`, `TQLLM_DEBUG=shader_info` for AMD register and spill data) | shows where each millisecond goes, which is how every change above was chosen |
@@ -62,7 +62,7 @@ and every difference was at a near-tie between the top two tokens.
 .\tools\windows\Start-tqLLM.ps1 -ServerPath .\tqserve.exe `
   -ModelPath D:\models\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf `
   -DraftPath D:\models\Qwen4-35B-A3B-DFlash2-Q8_0.gguf `
-  -Name qwen4-35b-a3b -Context 24576 -ExpertSlots 60 -WaitForReady
+  -Name qwen4-35b-a3b -Context 24576 -ExpertSlots 58 -WaitForReady
 ```
 
 4. Point any OpenAI-compatible client (OpenCode, T3 Code, Continue, ...) at `http://127.0.0.1:18081/v1`.
