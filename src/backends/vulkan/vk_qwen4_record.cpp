@@ -925,9 +925,14 @@ size_t VulkanQwen4::prefill_chunks(const uint32_t * t, size_t n, uint32_t pos) {
     for (; left >= kPrefill; left -= kPrefill) rows.push_back(kPrefill);
     for (uint32_t c : {kPrefill128, kPrefill64})
         if (left >= c) { rows.push_back(c); left -= c; }
+    // the last tokens in 16-token banks of the same layer-major pass: on their own they would be one decode-style pass
+    // each, which copies its missed experts layer by layer again
+    if (banked_prefill_ && !rows.empty())
+        for (; left >= kPrefill16; left -= kPrefill16) rows.push_back(kPrefill16);
     size_t done = 0;
     for (size_t b = 0; b < rows.size();) {
         const uint32_t nb = banked_prefill_ ? uint32_t(std::min<size_t>(kBanks, rows.size() - b)) : 1u;
+        if (nb == 1 && rows[b] < kPrefill64) break;  // a 16-token chunk alone: the caller's 16-token steps
         if (nb > 1) step_prefill_banks(t + done, &rows[b], nb, pos + uint32_t(done));
         else {
             step_prefill_gemm(t + done, rows[b], pos + uint32_t(done));
