@@ -137,21 +137,32 @@ void VulkanQwen4::begin_prompt(const std::vector<uint32_t> & prompt) {
     dev_.take_fill_ms();  // the profile's staging time counts this prompt's uploads only
     begin_t0_ = std::chrono::steady_clock::now();
     const size_t P = prompt.size();
+    using clk = std::chrono::steady_clock;
+    auto since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    double ph_resume = 0, ph_save = 0, ph_chunks = 0;
+    auto tph = clk::now();
     size_t i = resume_prompt(prompt);
+    ph_resume = since(tph);
     const size_t reused = i;
     if (keep_prompt_) {
         const auto at = turn_ends(prompt);
         for (const size_t end : at) {
             if (end <= i || end >= P) continue;
+            tph = clk::now();
             prefill_impl(std::vector<uint32_t>(prompt.begin() + i, prompt.begin() + ptrdiff_t(end)), uint32_t(i));
+            ph_chunks += since(tph);
             i = end;
+            tph = clk::now();
             save_prefix(prompt, i);
+            ph_save += since(tph);
         }
     }
     if (sp_.temperature <= 0.f) {
         const bool use_p16 = !L_.empty() && L_[0].slots >= int(kPrefill16) * topk_;
         // at least one token left for the first token's logits
+        tph = clk::now();
         i += prefill_chunks(&prompt[i], P - i - 1, uint32_t(i));
+        ph_chunks += since(tph);
         while (use_p16 && P - i > kPrefill16) {
             step_batch(&prompt[i], kPrefill16, uint32_t(i), kPrefill16, false, false, nullptr);
             inject_prefill_feats(kPrefill16, uint32_t(i));
@@ -192,6 +203,9 @@ void VulkanQwen4::begin_prompt(const std::vector<uint32_t> & prompt) {
         pf_layer_ms_ = pf_upload_ms_ = pf_exp_ms_ = 0;
         pf_bytes_ = pf_passes_ = pf_tokens_ = 0;
     }
+    if (stats_on_)
+        std::cerr << " [resume " << ph_resume << " ms, prefix saves " << ph_save << " ms, chunked prefill " << ph_chunks
+                  << " ms, the rest " << since(begin_t0_) - ph_resume - ph_save - ph_chunks << " ms]";
     if (stats_on_) std::cerr << "\n";
 }
 
