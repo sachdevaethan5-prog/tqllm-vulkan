@@ -133,6 +133,9 @@ Same PC (RX 6600 8 GB, Ryzen 5 5600X3D, 48 GB RAM), Qwen4-35B-A3B UD-IQ4_XS with
 | OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
 | OpenCode agent task "atomic ledger update" | 48.0 s | 35.7 s | 1.3x |
 
+The agent turn row comes from `tools/windows/Measure-AgentTurns.ps1`, run against a server started with
+`TQLLM_DEBUG=profile` so the log shows each request's prompt time.
+
 For reference, a Qwen4-35B-A3B fine-tune (Q4_K_M) under llama.cpp's Vulkan backend on this PC (experts split between the
 card and the CPU) wrote 14.9 to 16.8 tok/s and read prompts at 46.6 to 62.4 tok/s.
 
