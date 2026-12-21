@@ -9,7 +9,9 @@
 // lane's 8 rows x BN / 16 tokens take 8 dot4 each per step, then one scale FMA (and one minimum FMA). Tiles in shared
 // memory are double-buffered: the next block's raw weights and activations are loaded before this block's dot
 // products and stored into the other buffer after them (one barrier a step). Same tile and output layout as gemm.comp.
-// FMT: 12 Q4_K, 13 Q5_K, 16 Q8_0 split (vk_layout.hpp).
+// FMT: 12 Q4_K, 13 Q5_K, 16 Q8_0 split (vk_layout.hpp). KSPLIT: workgroup z takes one of gl_NumWorkGroups.z slices of
+// the blocks and writes its partial sums to slice z of Y (n x rows each; ksum.comp adds them), for matrices with too
+// few row x token tiles to fill the GPU.
 #define Q8S_D p.q6_d
 layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
 #include "common.glsl"
@@ -165,9 +167,16 @@ void main() {
     const uint xrow = tok * (p.cols / 16u), xsi = tok * (p.cols / 32u);
     vec4 acc[GN * 4u][2];
     [[unroll]] for (uint j = 0u; j < GN * 4u; ++j) { acc[j][0] = vec4(0.0); acc[j][1] = vec4(0.0); }
-    const uint steps = p.cols / 32u;
+#ifdef KSPLIT
+    const uint per = (p.cols / 32u + gl_NumWorkGroups.z - 1u) / gl_NumWorkGroups.z, s0 = gl_WorkGroupID.z * per;
+    const uint steps = min(p.cols / 32u, s0 + per) - s0, ybase = gl_WorkGroupID.z * p.n * p.rows;
+    const bool accum = false;
+#else
+    const uint steps = p.cols / 32u, s0 = 0u, ybase = 0u;
+    const bool accum = p.accumulate != 0u;
+#endif
     const uint off = (((gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) & SMASK) * SMUL) % steps;
-#define KCOL(s) ((((s) + off) % steps) * 32u)
+#define KCOL(s) ((s0 + (((s) + off) % steps)) * 32u)
     Raw ra;
     load_raw(ra, base, KCOL(0u), lh, xrow, xh, xsi);
     fill(0u, ra, KCOL(0u), lr, lh, tt, xh, xlane);
@@ -189,12 +198,12 @@ void main() {
                 if (row >= p.rows) continue;
                 const vec4 a = acc[4u * g + j][h];
                 if (p.rows % 4u == 0u) {
-                    const uint at = (t * p.rows + row) / 4u;
-                    y4[at] = p.accumulate != 0u ? y4[at] + a : a;
+                    const uint at = (ybase + t * p.rows + row) / 4u;
+                    y4[at] = accum ? y4[at] + a : a;
                 } else {
                     for (uint i = 0u; i < 4u && row + i < p.rows; ++i) {
-                        const uint at = t * p.rows + row + i;
-                        y[at] = p.accumulate != 0u ? y[at] + a[i] : a[i];
+                        const uint at = ybase + t * p.rows + row + i;
+                        y[at] = accum ? y[at] + a[i] : a[i];
                     }
                 }
             }

@@ -131,6 +131,26 @@ void VulkanQwen4::matvec_batch(Graph & g, const Mat & m, const Buffer & in, cons
             const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
             const std::string sfx = m.type == GGML_Q8_0 ? "q8s" : mat_suffix(m.type);
             g.label(" " + std::to_string(m.cols) + "x" + std::to_string(m.rows));
+            // too few tiles for the GPU's CUs (the 8192 x 260 hyper-connection projection: 12): split the columns into
+            // up to 8 slices of at least 16 blocks, then add the slices
+            const uint32_t tiles = ((m.rows + 127) / 128) * ((B + 63) / 64), steps = m.cols / 32;
+            uint32_t parts = 1;
+            if (tiles < 56 && m.rows <= kKSplitRows) {
+                parts = std::min<uint32_t>(kKSplit, (112 + tiles - 1) / tiles);
+                while (parts > 1 && steps / parts < 16) --parts;
+            }
+            if (parts > 1) {
+                if (!ksplit_.buffer) ksplit_ = dev_.device_buffer(size_t(kKSplit) * kXqTok * kKSplitRows * 4);
+                g.barrier();  // the slices' last reader (an earlier sum, maybe in a parallel() group) is done
+                g.dispatch(dev_.pipeline("gemmqk64_" + sfx), {m.buf, xq_codes(xq_, slot, B, m.cols), ksplit_, xq_scales(xq_, slot, B, m.cols)},
+                           push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64, parts);
+                g.barrier();
+                const uint32_t pk[3] = {B * m.rows, parts, acc};
+                g.dispatch(dev_.pipeline("ksum"), {ksplit_, out}, pk, sizeof(pk), (B * m.rows + 255) / 256);
+                auto & s = xq_slots_[slot];
+                s.disp = g.dispatches(); s.barriers = g.barriers();
+                return;
+            }
             g.dispatch(dev_.pipeline("gemmq64_" + sfx), {m.buf, xq_codes(xq_, slot, B, m.cols), out, xq_scales(xq_, slot, B, m.cols)},
                        push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64);
             auto & s = xq_slots_[slot];

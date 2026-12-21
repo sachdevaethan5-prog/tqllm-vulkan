@@ -721,6 +721,8 @@ private:
     std::array<XqSlot, kXqSlots> xq_slots_{};
     uint32_t xq_next_ = 0;
     Buffer xq_;
+    Buffer ksplit_;  // split-K gemmq partial sums: kKSplit slices of up to kXqTok x kKSplitRows
+    static constexpr uint32_t kKSplit = 8, kKSplitRows = 1024;
     uint32_t quant_act(Graph & g, const Arg & in, uint32_t cols, uint32_t rows = kBatch);
     void matvec_b8(Graph & g, const Mat & m, const Arg & in, const Arg & out, bool accumulate);
     void matvec_batch(Graph & g, const Mat & m, const Buffer & in, const Buffer & out, bool accumulate, uint32_t B);
