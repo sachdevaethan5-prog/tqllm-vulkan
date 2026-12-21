@@ -702,13 +702,17 @@ private:
     // Activations quantized to int8 for matmul8x.comp: kXqSlots rotating slots of kBatch rows x kXqCols columns (int8,
     // then a float scale and sum per 32). A slot is reused without a new q8act while nothing else was dispatched since
     // its last reader (q / k / v, shared-expert gate / up read one input back to back).
-    static constexpr uint32_t kXqSlots = 4, kXqCols = 8192;
-    static constexpr size_t kXqSlot = size_t(kBatch) * kXqCols + size_t(2) * kBatch * (kXqCols / 32) * 4;
-    struct XqSlot { uint64_t graph = 0; size_t disp = 0, barriers = 0, off = 0; VkBuffer src = VK_NULL_HANDLE; uint32_t cols = 0; };
+    static constexpr uint32_t kXqSlots = 4, kXqCols = 8192, kXqTok = 256;
+    static constexpr size_t kXqSlot = size_t(kXqTok) * kXqCols + size_t(2) * kXqTok * (kXqCols / 32) * 4;
+    static Arg xq_codes(const Buffer & b, uint32_t slot, uint32_t rows, uint32_t cols) { return Arg(b, size_t(slot) * kXqSlot, size_t(rows) * cols); }
+    static Arg xq_scales(const Buffer & b, uint32_t slot, uint32_t rows, uint32_t cols) {
+        return Arg(b, size_t(slot) * kXqSlot + size_t(kXqTok) * kXqCols, size_t(2) * rows * (cols / 32) * 4);
+    }
+    struct XqSlot { uint64_t graph = 0; size_t disp = 0, barriers = 0, off = 0; VkBuffer src = VK_NULL_HANDLE; uint32_t cols = 0, rows = 0; };
     std::array<XqSlot, kXqSlots> xq_slots_{};
     uint32_t xq_next_ = 0;
     Buffer xq_;
-    uint32_t quant_act(Graph & g, const Arg & in, uint32_t cols);
+    uint32_t quant_act(Graph & g, const Arg & in, uint32_t cols, uint32_t rows = kBatch);
     void matvec_b8(Graph & g, const Mat & m, const Arg & in, const Arg & out, bool accumulate);
     void matvec_batch(Graph & g, const Mat & m, const Buffer & in, const Buffer & out, bool accumulate, uint32_t B);
     // the 8 picks of one expert matrix (i: gate, up, down) from the slot pool

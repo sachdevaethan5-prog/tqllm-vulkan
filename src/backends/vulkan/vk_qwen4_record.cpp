@@ -43,21 +43,20 @@ void VulkanQwen4::matvec(Graph & g, const Mat & m, const Arg & in, const Arg & o
         g.dispatch(dev_.pipeline(std::string("matvec_") + mat_suffix(m.type)), {m.buf, in, out}, push, sizeof(push), gx, gy);
 }
 
-uint32_t VulkanQwen4::quant_act(Graph & g, const Arg & in, uint32_t cols) {
+uint32_t VulkanQwen4::quant_act(Graph & g, const Arg & in, uint32_t cols, uint32_t rows) {
     for (uint32_t i = 0; i < kXqSlots; ++i) {
         const auto & s = xq_slots_[i];
-        if (s.graph == g.id() && s.disp == g.dispatches() && s.src == in.b->buffer && s.off == in.offset && s.cols == cols) return i;
+        if (s.graph == g.id() && s.disp == g.dispatches() && s.src == in.b->buffer && s.off == in.offset && s.cols == cols && s.rows == rows) return i;
     }
     if (!xq_.buffer) xq_ = dev_.device_buffer(kXqSlots * kXqSlot);
     const uint32_t slot = xq_next_++ % kXqSlots;
     auto & s = xq_slots_[slot];
     // its last reader may still run (the caller grouped dispatches with parallel()): wait for it before overwriting
     if (s.graph == g.id() && s.barriers == g.barriers()) g.barrier();
-    const size_t so = size_t(slot) * kXqSlot;
-    const uint32_t push[2] = {cols, kBatch};
-    g.dispatch(dev_.pipeline("q8act"), {Arg(xq_, so, size_t(kBatch) * cols), in, Arg(xq_, so + size_t(kBatch) * kXqCols, size_t(2) * kBatch * (cols / 32) * 4)},
-               push, sizeof(push), (kBatch * (cols / 32) + 63) / 64);
-    s.graph = g.id(); s.src = in.b->buffer; s.off = in.offset; s.cols = cols;
+    const uint32_t push[2] = {cols, rows};
+    g.dispatch(dev_.pipeline("q8act"), {xq_codes(xq_, slot, rows, cols), in, xq_scales(xq_, slot, rows, cols)},
+               push, sizeof(push), (rows * (cols / 32) + 63) / 64);
+    s.graph = g.id(); s.src = in.b->buffer; s.off = in.offset; s.cols = cols; s.rows = rows;
     return slot;
 }
 
@@ -80,10 +79,9 @@ void VulkanQwen4::matvec_b8(Graph & g, const Mat & m, const Arg & in, const Arg 
         const uint32_t lanes = (m.rows <= 1024 && dev_.subgroup() >= 64) ? 64 : 32;
         groups2((m.rows + 256 / lanes - 1) / (256 / lanes), gx, gy);
         const uint32_t push[4] = {m.cols, m.rows, m.d_word, acc};
-        const size_t so = size_t(slot) * kXqSlot;
         g.label(" " + std::to_string(m.cols) + "x" + std::to_string(m.rows));
         g.dispatch(dev_.pipeline(lanes == 64 ? "b8x64_q8" : "b8x_q8"),
-                   {m.buf, Arg(xq_, so, size_t(kBatch) * m.cols), out, m.buf, Arg(xq_, so + size_t(kBatch) * kXqCols, size_t(2) * kBatch * (m.cols / 32) * 4)},
+                   {m.buf, xq_codes(xq_, slot, kBatch, m.cols), out, m.buf, xq_scales(xq_, slot, kBatch, m.cols)},
                    push, sizeof(push), gx, gy);
         auto & s = xq_slots_[slot];
         s.disp = g.dispatches(); s.barriers = g.barriers();
@@ -148,6 +146,20 @@ void VulkanQwen4::matvec_batch(Graph & g, const Mat & m, const Buffer & in, cons
         if ((m.type == GGML_F32 || m.type == GGML_BF16) && m.rows < 128) {
             const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
             g.dispatch(dev_.pipeline(std::string("mms_") + mat_suffix(m.type)), {m.buf, in, out}, push, sizeof(push), (m.rows + 31) / 32, (B + 3) / 4);
+            return;
+        }
+        if (dev_.int_dot() && (m.type == GGML_Q8_0 || m.type == GGML_Q4_K || m.type == GGML_Q5_K) && m.rows >= 128 &&
+            m.cols % 32 == 0 && m.cols <= kXqCols && B <= kXqTok) {
+            // gemmq.comp: packed int8 dot products on activations quantized once (q8act.comp); 64-token tiles (the
+            // 128-token tile needs 128 accumulators a lane and spills)
+            const uint32_t slot = quant_act(g, Arg(in), m.cols, B);
+            const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
+            const std::string sfx = m.type == GGML_Q8_0 ? "q8s" : mat_suffix(m.type);
+            g.label(" " + std::to_string(m.cols) + "x" + std::to_string(m.rows));
+            g.dispatch(dev_.pipeline("gemmq64_" + sfx), {m.buf, xq_codes(xq_, slot, B, m.cols), out, xq_scales(xq_, slot, B, m.cols)},
+                       push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64);
+            auto & s = xq_slots_[slot];
+            s.disp = g.dispatches(); s.barriers = g.barriers();
             return;
         }
         if (m.type == GGML_Q8_0 || m.type == GGML_Q4_K || m.type == GGML_Q5_K || m.type == GGML_Q6_K ||
