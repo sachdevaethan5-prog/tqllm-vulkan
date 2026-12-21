@@ -701,6 +701,16 @@ void VulkanQwen4::warm_host_tables() {
     for (auto & t : pool) t.join();
     std::cerr << "q4vk: read " << (done >> 20) << " MiB of n-gram table and experts into memory in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
+    // the transfer queue reads the experts in place: prompt uploads skip the copy into staging, which shares the memory
+    // bandwidth with the transfer itself
+    std::vector<std::pair<const void *, size_t>> ranges;
+    for (const auto & [m, t] : list)
+        if (m == &map_) {
+            const auto v = m->tensor(t);
+            ranges.push_back({v.data, v.size});
+        }
+    if (const size_t got = dev_.import_host(ranges))
+        std::cerr << "q4vk: the card reads " << (got >> 20) << " MiB of experts straight from memory\n";
 }
 
 void VulkanQwen4::advise_ple_rows(const std::vector<int32_t> & rows) const {

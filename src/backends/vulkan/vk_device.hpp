@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -114,6 +115,9 @@ public:
     // GPU's work); returns the value Graph::submit_after waits for (0: nothing to copy). The caller keeps every slot a
     // running compute pass reads out of `ops`.
     uint64_t upload_async(const Buffer & dst, const std::vector<CopyOp> & ops);
+    // let the transfer queue read these host ranges directly (VK_EXT_external_memory_host; the pages stay locked in memory):
+    // upload_async copies a region inside one straight from it, with no staging copy. Returns the bytes imported.
+    size_t import_host(const std::vector<std::pair<const void *, size_t>> & ranges);
     void download(const Buffer & src, size_t offset, void * dst, size_t bytes);
     void fill_zero(const Buffer & dst);
     const Pipeline & pipeline(const std::string & name);  // built-in shader by name (vk_shaders.hpp), built on first use
@@ -156,6 +160,13 @@ private:
     bool xpending_[kXPieces] = {};
     int xnext_ = 0;
     Buffer xstage_[kXPieces];
+    // import_host: host memory the transfer queue reads in place, sorted by `begin`
+    struct HostRegion { const char * begin; size_t bytes; VkBuffer buffer; VkDeviceMemory memory; };
+    std::vector<HostRegion> host_regions_;
+    bool host_import_ = false;
+    size_t import_align_ = 4096;
+    PFN_vkGetMemoryHostPointerPropertiesEXT host_ptr_props_ = nullptr;
+    int host_region(const void * p, size_t bytes) const;
     VkSemaphore copy_sem_ = VK_NULL_HANDLE;
     uint64_t copy_val_ = 0;
     VkQueryPool queries_ = VK_NULL_HANDLE;

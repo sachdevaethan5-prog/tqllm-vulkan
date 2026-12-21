@@ -257,6 +257,7 @@ Generated from `config/debug_keys.yaml`.
 | `situ_check` |  | Vulkan Inkling: GPU expert activations compared bitwise with the CPU (mismatch count on stderr) |
 | `split` |  | Flash-Next --split layer: every collective in order (where two ranks' sequences part) |
 | `splittime` |  | Flash-Next split prefill: per-part times for blocks of 256+ rows |
+| `staged_uploads` |  | Vulkan: prompt expert uploads go through a staging copy instead of the transfer queue reading the model's pages in place |
 | `stagemap` |  | MiniMax verify-step stage map |
 | `stageprof` |  | eager verify, per-stage time |
 | `state_fetch_stall` | MS | tqserve --state-peer: delay each state fetch by MS (tests the re-prefill fallback) |

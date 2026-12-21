@@ -116,6 +116,18 @@ Device::Device(int index) {
         for (const auto & x : ep) has = has || std::strcmp(x.extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0;
         bool has_info = false;
         for (const auto & x : ep) has_info = has_info || std::strcmp(x.extensionName, VK_AMD_SHADER_INFO_EXTENSION_NAME) == 0;
+        // expert uploads read straight from the model's pages in memory (no staging copy), on the transfer queue
+        bool has_host = false;
+        for (const auto & x : ep) has_host = has_host || std::strcmp(x.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0;
+        if (has_host && xfamily_ != UINT32_MAX && !debug_on("staged_uploads")) {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &hp;
+            vkGetPhysicalDeviceProperties2(phys_, &p2);
+            if (hp.minImportedHostPointerAlignment) import_align_ = size_t(hp.minImportedHostPointerAlignment);
+            exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            host_import_ = true;
+        }
         if (has_info && debug_on("shader_info")) {  // per-pipeline registers / LDS / scratch, and a disassembly on request
             exts.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
             shader_info_ = true;
@@ -146,6 +158,10 @@ Device::Device(int index) {
     dci.enabledExtensionCount = uint32_t(exts.size()); dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
     check(vkCreateDevice(phys_, &dci, nullptr, &device_), "vkCreateDevice");
     vkGetDeviceQueue(device_, family_, 0, &queue_);
+    if (host_import_) {
+        host_ptr_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(device_, "vkGetMemoryHostPointerPropertiesEXT"));
+        host_import_ = host_ptr_props_ != nullptr;
+    }
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; pci.queueFamilyIndex = family_;
     check(vkCreateCommandPool(device_, &pci, nullptr, &cmd_pool_), "vkCreateCommandPool");
@@ -189,6 +205,10 @@ Device::~Device() {
         vkDestroyShaderModule(device_, p->module, nullptr);
     }
     vkDestroyQueryPool(device_, queries_, nullptr);
+    for (const auto & r : host_regions_) {
+        vkDestroyBuffer(device_, r.buffer, nullptr);
+        vkFreeMemory(device_, r.memory, nullptr);
+    }
     if (xqueue_) {
         for (auto f : xfence_) vkDestroyFence(device_, f, nullptr);
         vkFreeCommandBuffers(device_, xpool_, kXPieces, xcmd_);
@@ -320,6 +340,98 @@ void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t 
         done += n;
     }
 }
+int Device::host_region(const void * p, size_t bytes) const {
+    const char * c = static_cast<const char *>(p);
+    auto it = std::upper_bound(host_regions_.begin(), host_regions_.end(), c,
+                               [](const char * v, const HostRegion & r) { return v < r.begin; });
+    if (it == host_regions_.begin()) return -1;
+    --it;
+    return c + bytes <= it->begin + it->bytes ? int(it - host_regions_.begin()) : -1;
+}
+
+size_t Device::import_host(const std::vector<std::pair<const void *, size_t>> & ranges) {
+    if (!host_import_ || !xqueue_) return 0;
+    // whole aligned pages, overlapping or touching ranges merged (each page imported once), cut into pieces of at most 1 GiB
+    const uintptr_t al = uintptr_t(import_align_);
+    std::vector<std::pair<uintptr_t, uintptr_t>> pages;
+    for (const auto & [p, n] : ranges) {
+        if (!n) continue;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        pages.push_back({a & ~(al - 1), (a + n + al - 1) & ~(al - 1)});
+    }
+    std::sort(pages.begin(), pages.end());
+    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+    for (const auto & r : pages) {
+        if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+        else merged.push_back(r);
+    }
+    const uintptr_t piece = uintptr_t(1) << 30;
+    const uint32_t fams[2] = {family_, xfamily_};
+    // one piece as host memory of handle type `type`; false (nothing kept) when the driver refuses it
+    auto import_one = [&](uintptr_t lo, size_t size, VkExternalMemoryHandleTypeFlagBits type) {
+        void * base = reinterpret_cast<void *>(lo);
+        VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        if (host_ptr_props_(device_, type, base, &hp) != VK_SUCCESS || !hp.memoryTypeBits) return false;
+        VkExternalMemoryBufferCreateInfo eb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        eb.handleTypes = type;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.pNext = &eb;
+        bci.size = size;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices = fams;
+        VkBuffer buf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(device_, &bci, nullptr, &buf) != VK_SUCCESS) return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device_, buf, &req);
+        const uint32_t bits = req.memoryTypeBits & hp.memoryTypeBits;
+        uint32_t t = 0;
+        while (t < 32 && !(bits & (1u << t))) ++t;
+        VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        imp.handleType = type;
+        imp.pHostPointer = base;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = &imp;
+        mai.allocationSize = size;
+        mai.memoryTypeIndex = t;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (t == 32 || req.size > size || vkAllocateMemory(device_, &mai, nullptr, &mem) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            return false;
+        }
+        if (vkBindBufferMemory(device_, buf, mem, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            vkFreeMemory(device_, mem, nullptr);
+            return false;
+        }
+        const HostRegion r{static_cast<const char *>(base), size, buf, mem};
+        host_regions_.insert(std::upper_bound(host_regions_.begin(), host_regions_.end(), r,
+                                              [](const HostRegion & x, const HostRegion & y) { return x.begin < y.begin; }), r);
+        return true;
+    };
+    // a private allocation, or (a file's mapped view) foreign memory: the first kind the driver takes is kept
+    VkExternalMemoryHandleTypeFlagBits types[2] = {VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                   VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT};
+    int nt = 2;
+    size_t done = 0;
+    for (const auto & [lo0, hi] : merged)
+        for (uintptr_t lo = lo0; lo < hi; lo += piece) {
+            const size_t size = size_t(std::min(hi - lo, piece));
+            bool ok = false;
+            for (int k = 0; k < nt && !ok; ++k)
+                if ((ok = import_one(lo, size, types[k])) && k == 1) { types[0] = types[1]; nt = 1; }
+            if (!ok) {
+                std::fprintf(stderr, "vk: the driver would not import %zu MiB of host memory at %zu MiB (expert uploads after it are staged)\n",
+                             size >> 20, done >> 20);
+                return done;
+            }
+            if (nt == 2) nt = 1;  // the first kind worked
+            done += size;
+        }
+    return done;
+}
+
 uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & ops) {
     if (ops.empty()) return 0;
     if (!xqueue_) {  // no transfer queue: the batched upload on the compute queue (ordered before the next submission)
@@ -328,20 +440,67 @@ uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & op
     }
     for (const auto & op : ops)
         if (op.dst_offset + op.bytes > dst.bytes || op.bytes > kXPiece) throw std::out_of_range("Vulkan upload_async: region past the buffer or the staging size");
-    size_t i = 0;
-    while (i < ops.size()) {
+    // a ring entry whose last copy has finished, its command buffer begun
+    auto take = [&]() {
         const int cur = xnext_;
         xnext_ = (xnext_ + 1) % kXPieces;
-        if (xpending_[cur]) {  // its last copy has read the staging buffer
+        if (xpending_[cur]) {
             check(wait_fence(device_, xfence_[cur]), "vkWaitForFences(transfer)");
             check(vkResetFences(device_, 1, &xfence_[cur]), "vkResetFences(transfer)");
             xpending_[cur] = false;
         }
+        check(vkResetCommandBuffer(xcmd_[cur], 0), "vkResetCommandBuffer(transfer)");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(xcmd_[cur], &bi), "vkBeginCommandBuffer(transfer)");
+        return cur;
+    };
+    // each submission also waits for the one before it, so the timeline only rises
+    auto send = [&](int cur) {
+        check(vkEndCommandBuffer(xcmd_[cur]), "vkEndCommandBuffer(transfer)");
+        const uint64_t prev = copy_val_, next = ++copy_val_;
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.waitSemaphoreValueCount = 1; ts.pWaitSemaphoreValues = &prev;
+        ts.signalSemaphoreValueCount = 1; ts.pSignalSemaphoreValues = &next;
+        const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.pNext = &ts;
+        si.waitSemaphoreCount = 1; si.pWaitSemaphores = &copy_sem_; si.pWaitDstStageMask = &stage;
+        si.commandBufferCount = 1; si.pCommandBuffers = &xcmd_[cur];
+        si.signalSemaphoreCount = 1; si.pSignalSemaphores = &copy_sem_;
+        check(vkQueueSubmit(xqueue_, 1, &si, xfence_[cur]), "vkQueueSubmit(transfer)");
+        xpending_[cur] = true;
+    };
+    // the regions inside imported host memory: copied in place
+    std::vector<const CopyOp *> staged;
+    staged.reserve(ops.size());
+    if (!host_regions_.empty()) {
+        std::vector<std::vector<VkBufferCopy>> per(host_regions_.size());
+        bool any = false;
+        for (const auto & op : ops) {
+            const int r = host_region(op.src, op.bytes);
+            if (r < 0) { staged.push_back(&op); continue; }
+            per[size_t(r)].push_back(VkBufferCopy{size_t(static_cast<const char *>(op.src) - host_regions_[size_t(r)].begin),
+                                                  dst.base + op.dst_offset, op.bytes});
+            any = true;
+        }
+        if (any) {
+            const int cur = take();
+            for (size_t r = 0; r < per.size(); ++r)
+                if (!per[r].empty()) vkCmdCopyBuffer(xcmd_[cur], host_regions_[r].buffer, dst.buffer, uint32_t(per[r].size()), per[r].data());
+            send(cur);
+        }
+    } else
+        for (const auto & op : ops) staged.push_back(&op);
+    // the rest through the staging ring
+    size_t i = 0;
+    while (i < staged.size()) {
+        const int cur = take();
         std::vector<VkBufferCopy> regions;
         size_t pos = 0, j = i;
-        for (; j < ops.size() && pos + ops[j].bytes <= kXPiece; ++j) {
-            regions.push_back(VkBufferCopy{pos, dst.base + ops[j].dst_offset, ops[j].bytes});
-            pos += ops[j].bytes;
+        for (; j < staged.size() && pos + staged[j]->bytes <= kXPiece; ++j) {
+            regions.push_back(VkBufferCopy{pos, dst.base + staged[j]->dst_offset, staged[j]->bytes});
+            pos += staged[j]->bytes;
         }
         {
             const auto f0 = std::chrono::steady_clock::now();
@@ -349,7 +508,7 @@ uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & op
             const size_t n = j - i;
             const unsigned nt = pos >= (size_t(8) << 20) ? 4u : 1u;
             auto work = [&](unsigned k) {
-                for (size_t r = k; r < n; r += nt) std::memcpy(st + regions[r].srcOffset, ops[i + r].src, ops[i + r].bytes);
+                for (size_t r = k; r < n; r += nt) std::memcpy(st + regions[r].srcOffset, staged[i + r]->src, staged[i + r]->bytes);
             };
             if (nt == 1) work(0);
             else {
@@ -360,30 +519,13 @@ uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & op
             }
             fill_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
         }
-        VkCommandBuffer cmd = xcmd_[cur];
-        check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(transfer)");
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(transfer)");
-        vkCmdCopyBuffer(cmd, xstage_[cur].buffer, dst.buffer, uint32_t(regions.size()), regions.data());
-        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(transfer)");
-        // each copy also waits for the one before it, so the timeline only rises
-        const uint64_t prev = copy_val_, next = ++copy_val_;
-        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-        ts.waitSemaphoreValueCount = 1; ts.pWaitSemaphoreValues = &prev;
-        ts.signalSemaphoreValueCount = 1; ts.pSignalSemaphoreValues = &next;
-        const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.pNext = &ts;
-        si.waitSemaphoreCount = 1; si.pWaitSemaphores = &copy_sem_; si.pWaitDstStageMask = &stage;
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        si.signalSemaphoreCount = 1; si.pSignalSemaphores = &copy_sem_;
-        check(vkQueueSubmit(xqueue_, 1, &si, xfence_[cur]), "vkQueueSubmit(transfer)");
-        xpending_[cur] = true;
+        vkCmdCopyBuffer(xcmd_[cur], xstage_[cur].buffer, dst.buffer, uint32_t(regions.size()), regions.data());
+        send(cur);
         i = j;
     }
     return copy_val_;
 }
+
 void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, bool wait) {
     if (ops.empty()) return;
     if (dst.mapped) {

@@ -464,6 +464,9 @@ keys:
   - name: splittime
     value: ""
     doc: "Flash-Next split prefill: per-part times for blocks of 256+ rows"
+  - name: staged_uploads
+    value: ""
+    doc: "Vulkan: prompt expert uploads go through a staging copy instead of the transfer queue reading the model's pages in place"
   - name: stagemap
     value: ""
     doc: "MiniMax verify-step stage map"
