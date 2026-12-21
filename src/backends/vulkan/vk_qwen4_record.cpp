@@ -123,6 +123,20 @@ void VulkanQwen4::matvec_batch(Graph & g, const Mat & m, const Buffer & in, cons
         // or mms (32x4) for full 36-CU saturation. Medium rows (128..2048: sh_gate, sh_up, k, v, out, o, sh_down)
         // use gemm64 (128x64, 4x fewer weight reads than b16 and 32-64 WGs across parallel ops); large rows (> 2048)
         // use gemm (128x128, peak 3.7 TFLOP/s).
+        if (dev_.int_dot() && (m.type == GGML_Q8_0 || m.type == GGML_Q4_K || m.type == GGML_Q5_K) && m.rows >= 128 &&
+            m.cols % 32 == 0 && m.cols <= kXqCols && B <= kXqTok) {
+            // gemmq.comp: packed int8 dot products on activations quantized once (q8act.comp); 64-token tiles (the
+            // 128-token tile needs 128 accumulators a lane and spills)
+            const uint32_t slot = quant_act(g, Arg(in), m.cols, B);
+            const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
+            const std::string sfx = m.type == GGML_Q8_0 ? "q8s" : mat_suffix(m.type);
+            g.label(" " + std::to_string(m.cols) + "x" + std::to_string(m.rows));
+            g.dispatch(dev_.pipeline("gemmq64_" + sfx), {m.buf, xq_codes(xq_, slot, B, m.cols), out, xq_scales(xq_, slot, B, m.cols)},
+                       push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64);
+            auto & s = xq_slots_[slot];
+            s.disp = g.dispatches(); s.barriers = g.barriers();
+            return;
+        }
         if (m.rows <= 512) {
             if (m.type == GGML_Q8_0) {
                 groups2((m.rows + 31) / 32, gx, gy);
@@ -146,20 +160,6 @@ void VulkanQwen4::matvec_batch(Graph & g, const Mat & m, const Buffer & in, cons
         if ((m.type == GGML_F32 || m.type == GGML_BF16) && m.rows < 128) {
             const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
             g.dispatch(dev_.pipeline(std::string("mms_") + mat_suffix(m.type)), {m.buf, in, out}, push, sizeof(push), (m.rows + 31) / 32, (B + 3) / 4);
-            return;
-        }
-        if (dev_.int_dot() && (m.type == GGML_Q8_0 || m.type == GGML_Q4_K || m.type == GGML_Q5_K) && m.rows >= 128 &&
-            m.cols % 32 == 0 && m.cols <= kXqCols && B <= kXqTok) {
-            // gemmq.comp: packed int8 dot products on activations quantized once (q8act.comp); 64-token tiles (the
-            // 128-token tile needs 128 accumulators a lane and spills)
-            const uint32_t slot = quant_act(g, Arg(in), m.cols, B);
-            const uint32_t push[7] = {m.cols, m.rows, m.words, B, acc, m.scales_word, m.d_word};
-            const std::string sfx = m.type == GGML_Q8_0 ? "q8s" : mat_suffix(m.type);
-            g.label(" " + std::to_string(m.cols) + "x" + std::to_string(m.rows));
-            g.dispatch(dev_.pipeline("gemmq64_" + sfx), {m.buf, xq_codes(xq_, slot, B, m.cols), out, xq_scales(xq_, slot, B, m.cols)},
-                       push, sizeof(push), (m.rows + 127) / 128, (B + 63) / 64);
-            auto & s = xq_slots_[slot];
-            s.disp = g.dispatches(); s.barriers = g.barriers();
             return;
         }
         if (m.type == GGML_Q8_0 || m.type == GGML_Q4_K || m.type == GGML_Q5_K || m.type == GGML_Q6_K ||
