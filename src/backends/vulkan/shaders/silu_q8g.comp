@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SwiGLU then int8 quantization of only the rows an expert pass computed: for each group of the pass's down-projection
+// table (cnt, then its input rows), rows t of silu(G) * U quantized as q8act.comp lays them out (int8 per 32 columns,
+// scale max|x| / 127 at s[t * nb + b], float sum at s[nb * rows + t * nb + b]). A pass holds a few of the batch's
+// B x 8 rows, so this replaces silu_mul + q8act over all of them.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) writeonly buffer Q { uint q[]; };
+layout(std430, binding = 1) readonly buffer G { vec4 g4[]; };
+layout(std430, binding = 2) readonly buffer U { vec4 u4[]; };
+layout(std430, binding = 3) writeonly buffer S { float s[]; };
+layout(std430, binding = 4) readonly buffer T { uint grp[]; };
+layout(push_constant) uniform Push { uint cols, rows; } p;
+
+void main() {
+    const uint nb = p.cols / 32u, row0 = gl_WorkGroupID.x * 36u, cnt = grp[row0 + 1u];
+    for (uint item = gl_LocalInvocationID.x; item < cnt * nb; item += 256u) {
+        const uint j = item / nb, b = item - j * nb, t = grp[row0 + 2u + j];
+        const uint base = t * (p.cols / 4u) + b * 8u;
+        vec4 v[8];
+        float m = 0.0, sum = 0.0;
+        for (uint i = 0u; i < 8u; ++i) {
+            const vec4 g = g4[base + i], u = u4[base + i];
+            v[i] = g * (vec4(sigmoid(g.x), sigmoid(g.y), sigmoid(g.z), sigmoid(g.w)) * u);
+            const vec4 a = abs(v[i]);
+            m = max(m, max(max(a.x, a.y), max(a.z, a.w)));
+            sum += v[i].x + v[i].y + v[i].z + v[i].w;
+        }
+        const float inv = m > 0.0 ? 1.0 / m : 0.0;
+        for (uint i = 0u; i < 8u; ++i) q[base + i] = packSnorm4x8(v[i] * inv);
+        const uint gid = t * nb + b;
+        s[gid] = m * (1.0 / 127.0);
+        s[nb * p.rows + gid] = sum;
+    }
+}

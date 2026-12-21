@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <thread>
+#include <tuple>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -760,6 +761,17 @@ private:
         const uint32_t push[2] = {cols, rows};
         g.dispatch(dev_.pipeline("q8act"), {Arg(q, 0, size_t(rows) * cols), in, Arg(q, codes, size_t(2) * rows * (cols / 32) * 4)},
                    push, sizeof(push), (rows * (cols / 32) + 63) / 64);
+    }
+    // mix_'s B rows quantized into xqm_ for the int8 expert passes: once a layer, submitted ahead of its first pass
+    std::map<std::tuple<VkBuffer, size_t, uint32_t>, std::unique_ptr<Graph>> xqm_graphs_;
+    Graph & quant_mix_graph(uint32_t B) {
+        auto & g = xqm_graphs_[{mix_.buffer, mix_.base, B}];
+        if (!g) {
+            g = std::make_unique<Graph>(dev_);
+            quant_rows(*g, mix_, B, uint32_t(hidden_), xqm_, kBanks * kPrefill);
+            g->finish();
+        }
+        return *g;
     }
     void experts_batch_q(Graph & g, Layer & L, int i, const Buffer & q, uint32_t xrows, uint32_t max_rows, const Buffer & out, uint32_t B) {
         const auto & pt = L.part[i];

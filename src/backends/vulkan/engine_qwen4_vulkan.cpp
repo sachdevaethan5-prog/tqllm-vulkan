@@ -1213,6 +1213,11 @@ void VulkanQwen4::route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_gra
             for (int s : ps.tail_slots) L.stamp[size_t(s)] = pass1_clock - 1;
     };
     if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+    if (experts_int8(L, B)) {  // the passes' quantized input, ahead of the first (queue order; its graph ends in a barrier)
+        Graph & qg = quant_mix_graph(B);
+        if (async) qg.submit();
+        else qg.run();
+    }
     Pass cur;
     if (!first.empty()) {
         cur.exps = std::move(first);
