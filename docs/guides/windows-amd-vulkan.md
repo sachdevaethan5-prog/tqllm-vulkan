@@ -10,14 +10,14 @@ changed, why, and what each change buys on this class of hardware.
 | Part | What it is | Why it matters |
 | --- | --- | --- |
 | GPU | AMD Radeon RX 6600, 8 GB, RDNA2 | holds about a quarter of the model; no CUDA, so Vulkan only |
-| GPU link | PCIe x8, about 8 GB/s measured | every expert not on the card has to cross this link |
+| GPU link | PCIe 4.0 x8, 12.6 GB/s measured for copies | every expert not on the card has to cross this link |
 | CPU | AMD Ryzen 5 5600X3D, 6 cores / 12 threads, AVX2 | can compute experts itself, but also runs the desktop |
 | RAM | 48 GB | holds the whole 18 GB model, so experts come from RAM, not disk |
 | OS | Windows 11 | upstream tqLLM had no native Windows build for this engine |
 
 The model file (UD-IQ4_XS) is about 18 GB. Each of its 40 layers has 256 experts and each token uses 8 of them. On an
 8 GB card only about 58 to 60 experts a layer fit next to the rest of the model and a 24K-token context, so most tokens need
-experts that are not on the card. Copying them over an 8 GB/s link is what made the first Windows build slow: about
+experts that are not on the card. Copying them over the PCIe link is what made the first Windows build slow: about
 7 to 11 tokens a second when writing and about 50 tokens a second when reading a prompt.
 
 ## What the fork changed, and the benefit on this hardware
@@ -48,7 +48,7 @@ agent use.
   the card once for the whole prompt instead of once per chunk. The short leftover chunks join the same pass, and all
   the GPU command lists are recorded once at load.
 - Attention over a batch runs one workgroup per KV head and token.
-- Expert copies go through two staging buffers so copying and computing overlap; large fills use four threads.
+- Expert copies run on the card's copy engine while it computes (section 7).
 
 Benefit: fewer trips over the PCIe link. Cold prompt reading went from 99 to about 190 tokens a second on a
 2,284-token prompt.
@@ -90,20 +90,43 @@ checks 8 drafted tokens per step, so most of the work is small batch-8 matrix pr
 - `TQLLM_DEBUG=shader_info[:NAME]` (AMD): registers, shared memory and spills of every shader, and the disassembly of
   NAME.
 
-Tried and dropped: an int8 version of the prompt-reading matmul (`gemmq`). It was slower than the existing float one
-on this card (840 vs 814 ms of GPU time per 256 tokens), so it is not included.
+### 7. Prompt reading on int8 math and the copy engine
+
+Reading a long prompt is mostly big matrix products and expert copies. Both now use hardware the first builds left idle.
+
+- Prompt matmuls (`gemmq.comp`) quantize each 256-token chunk's activations to int8 once and use packed int8 dot
+  products for Q8_0, Q4_K, Q5_K and Q6_K weights, in 128-row x 64-token tiles. Matrices with too few tiles to fill
+  the 28 compute units (the 8192 x 260 hyper-connection projection gave 12) split their columns into up to 8 slices
+  that are added afterwards (`ksum.comp`).
+- Expert passes (`mvxgq.comp`) do the same for the routed experts (IQ4_XS and Q4_K). Each layer's input is quantized
+  once, and SwiGLU plus the quantization of its output run only on the rows the pass computes (`silu_q8g.comp`),
+  instead of on all 16K rows of a 2048-token batch every pass.
+- Expert uploads run on the card's separate copy engine (a transfer-only Vulkan queue): while one pass computes, the
+  experts of the next pass are copied into slots the running pass does not read, and a timeline semaphore makes each
+  pass wait only for its own copies.
+- The copy engine reads the experts straight out of RAM. The 16.6 GB of routed experts are copied once at load into
+  locked memory the card can read (`VK_EXT_external_memory_host`; AMD's driver takes private memory but not the
+  model file's mapped view), and the file's cached pages for them are dropped, so RAM use stays the same. Before
+  this, the CPU copied every expert into a staging buffer first: 124 GB of extra memory traffic on a 22K-token prompt,
+  competing with the copy engine for the same RAM.
+
+`TQLLM_DEBUG=sync_uploads` turns the copy engine off and `TQLLM_DEBUG=staged_uploads` keeps the staging copy, to
+compare. Benefit: GPU time per 256-token chunk fell from 808 to 435 ms, and a new 22,353-token prompt is read in
+41.6 s instead of 105 s (537 tok/s). Greedy choices on a 200-token float reference differ at 4 to 7 positions, all
+near-ties.
 
 ## Results
 
 Same PC (RX 6600 8 GB, Ryzen 5 5600X3D, 48 GB RAM), Qwen4-35B-A3B UD-IQ4_XS with the DFlash2 Q8_0 drafter, 24K context,
-60 expert slots a layer (58 since the 2048-token prompt passes), thinking off, greedy decoding.
+58 expert slots a layer, thinking off, greedy decoding.
 
 | Measure | Start of the speed work | Now | Change |
 | --- | ---: | ---: | ---: |
 | Writing speed, code | 31 tok/s | 62 to 71 tok/s | about 2.1x |
 | Writing speed, prose | not measured | 35 to 39 tok/s | |
 | GPU time per 8-token verify step (2.3K context) | 99 ms | 45 ms | 2.2x |
-| Reading a new 2,284-token prompt | 99 tok/s | about 190 tok/s | 1.9x |
+| Reading a new prompt | 99 tok/s (2,284 tokens) | 540 tok/s (7.5K and 22K tokens) | about 5.5x |
+| Reading a new 22,353-token prompt | 105 s (December 20 build) | 41.6 s | 2.5x |
 | First token of a follow-up or same-system-prompt request | about 18 s | 0.2 to 0.7 s | 25x or more |
 | OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
 | OpenCode agent task "atomic ledger update" | 48.0 s | 35.7 s | 1.3x |
@@ -118,9 +141,10 @@ The int8 paths are not bit-identical to the float ones: on a 315-token greedy re
 306 to 309 positions, and every disagreement sat at a near-tie (top-2 logit margin 0.02 to 0.47, against a median of
 7.6).
 
-What limits it now: copying experts over PCIe (about 8 GB/s, about 9 GB for a 512-token prompt), the card's float
-prompt-reading matmuls, and the CPU half of each decode step. A card with more memory or a full x16 link would cut the
-first; a faster disk only helps the first load.
+What limits it now: on a 22K-token prompt, 25 s of dense layer math (attention and the big matmuls, now int8) and
+12.6 s of expert passes, which move about 124 GB over the PCIe 4.0 x8 link while they compute. When writing, the
+CPU half of each step and the expert copies. A card with more memory or a full x16 link would cut the copies; a
+faster disk only helps the first load.
 
 ## Run it
 
@@ -146,6 +170,9 @@ Settings that matter on an 8 GB card:
 - `TQLLM_VK_MISS_UPLOADS`: missed experts copied to the card per layer per step (default 2); the rest run on the CPU.
 - `TQLLM_VK_THREADS`: CPU expert threads. Default is a third of the logical CPUs so the desktop stays smooth.
 - `TQLLM_VK_PROMPT_CACHE_MB`: RAM kept for reusable prompts (default 4096).
+
+RAM: the model's 18 GB are held in memory, 16.6 GB of it locked for the copy engine, plus up to 4 GB of kept prompts.
+48 GB was tested.
 
 ## Credit
 

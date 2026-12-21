@@ -18,7 +18,8 @@ Qwen4-35B-A3B UD-IQ4_XS (about 18 GB) with the DFlash2 Q8_0 drafter, 24K context
 | --- | ---: | ---: | ---: |
 | Writing speed, code | 31 tok/s | 62 to 71 tok/s | about 2.1x |
 | Writing speed, prose | not measured | 35 to 39 tok/s | |
-| Reading a new 2,284-token prompt | 99 tok/s | about 190 tok/s | 1.9x |
+| Reading a new prompt | 99 tok/s (2,284 tokens) | 540 tok/s (7.5K and 22K tokens) | about 5.5x |
+| Reading a new 22,353-token prompt | 105 s | 41.6 s | 2.5x |
 | First token of a follow-up message | about 18 s | 0.2 to 0.7 s | 25x or more |
 | GPU time per 8-token verify step | 99 ms | 45 ms | 2.2x |
 | OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
@@ -30,7 +31,7 @@ Qwen4-35B-A3B fine-tune (Q4_K_M) under llama.cpp's Vulkan backend on the same PC
 ## What this fork did
 
 The model is about 18 GB; the card has 8 GB. Each of the model's 40 layers has 256 experts and each token uses 8 of
-them, so most tokens need experts that are not on the card, and copying them over an 8 GB/s link was the bottleneck.
+them, so most tokens need experts that are not on the card, and copying them over the PCIe link was the bottleneck.
 The changes, and what each buys on this hardware:
 
 | Change | Benefit on an 8 GB AMD card |
@@ -40,6 +41,7 @@ The changes, and what each buys on this hardware:
 | **Layer-major prompt reading** (each layer runs up to eight 256-token chunks (2048 tokens) at once; double-buffered expert copies; GPU commands recorded at load) | each expert crosses PCIe once per prompt instead of once per chunk: prompt reading about 2x faster |
 | **CPU and GPU split each step** (missed experts past the first two a layer run on the CPU with AVX2 while the card runs the ones it holds) | the idle CPU cores replace slow PCIe copies; a third of the CPU threads by default so the desktop stays smooth |
 | **int8 GPU math** (RDNA2 packed int8 dot products for the batch-8 matmuls, faster IQ4_XS and Q4_K expert kernels, attention split across the card) | GPU time per speculative step cut from 99 ms to 45 ms |
+| **Prompt reading on int8 math and the copy engine** (int8 prompt matmuls for Q8_0 / Q4_K / Q5_K / Q6_K with split-K for small matrices, int8 expert passes, expert uploads on the card's copy engine read straight from locked RAM while the previous pass computes) | a new 22K-token prompt in 41.6 s instead of 105 s; GPU time per 256-token chunk 808 to 435 ms |
 | **Profiling tools** (`TQLLM_DEBUG=profile`, `tqvk-run --profile-verify`, `TQLLM_DEBUG=shader_info` for AMD register and spill data) | shows where each millisecond goes, which is how every change above was chosen |
 
 The full explanation, with every measurement and setting:
@@ -68,14 +70,14 @@ and every difference was at a near-tie between the top two tokens.
 4. Point any OpenAI-compatible client (OpenCode, T3 Code, Continue, ...) at `http://127.0.0.1:18081/v1`.
 
 If the display runs on another GPU, pass `-VkDevice N` (the card's index in `vulkaninfo`). System RAM holds the
-whole model (about 18 GB) plus up to 4 GB of kept prompts; 48 GB was tested. Settings for small cards (`TQLLM_VK_EXPERT_SLOTS`, `TQLLM_VK_MISS_UPLOADS`, `TQLLM_VK_THREADS`,
+whole model (about 18 GB, 16.6 GB of it locked for the copy engine) plus up to 4 GB of kept prompts; 48 GB was tested. Settings for small cards (`TQLLM_VK_EXPERT_SLOTS`, `TQLLM_VK_MISS_UPLOADS`, `TQLLM_VK_THREADS`,
 `TQLLM_VK_PROMPT_CACHE_MB`) are in the [guide](docs/guides/windows-amd-vulkan.md#run-it) and
 [docs/FLAGS.md](docs/FLAGS.md).
 
 ## What limits it now
 
-Copying experts over PCIe (about 8 GB/s), the card's float prompt-reading matmuls, and the CPU half of each step. A
-card with more memory or a full x16 link helps most. Only Qwen4-35B-A3B on the Vulkan backend was tuned and tested
+Dense layer math and expert copies over PCIe 4.0 x8 (12.6 GB/s) when reading prompts, and the CPU half of each step
+when writing. A card with more memory or a full x16 link helps most. Only Qwen4-35B-A3B on the Vulkan backend was tuned and tested
 here; everything else in the tree is upstream tqLLM as forked.
 
 ## Credits
