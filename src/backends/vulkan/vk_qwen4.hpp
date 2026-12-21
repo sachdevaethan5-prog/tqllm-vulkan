@@ -81,6 +81,8 @@ struct Mat {
     uint32_t type = 0, cols = 0, rows = 0, words = 0;
     uint32_t scales_word = 0, d_word = 0;  // Q6_K / Q8_0 split layouts (vk_layout.hpp)
 };
+// layer-major prefill: up to this many 256-token chunks per layer pass (VulkanQwen4::kBanks)
+inline constexpr uint32_t kPrefillBanks = 8;
 struct ExpertPart { uint32_t type = 0, cols = 0, rows = 0; size_t bytes = 0, at = 0; };
 struct Layer {
     bool attention = false;
@@ -104,7 +106,7 @@ struct Layer {
     int slots = 0;
     Buffer pool, table, grp_table, weights;  // table: 24 slot bases; grp_table: 3 x 64 x 20 batch groups; weights: 8 x 16
     Buffer weights_all;                      // kBanks x kPrefill rows: weights is bank 0 (layer-major prefill)
-    std::array<Buffer, 4> weights_b;
+    std::array<Buffer, kPrefillBanks> weights_b;
     std::vector<int> slot_of, expert_in;
     std::vector<uint64_t> stamp;
     std::vector<uint32_t> freq;
@@ -515,7 +517,7 @@ private:
     static constexpr uint32_t kPrefill64 = 64;
     static constexpr uint32_t kPrefill128 = 128;
     static constexpr uint32_t kPrefill = 256;
-    static constexpr uint32_t kBanks = 8;          // layer-major prefill: up to kBanks x kPrefill tokens per layer pass
+    static constexpr uint32_t kBanks = kPrefillBanks;  // layer-major prefill: up to kBanks x kPrefill tokens per layer pass
     // expert groups (<= 16 assignments) of one pass of B tokens: B x 8 / 16 full ones plus one partial per expert
     static constexpr uint32_t group_cap(uint32_t B) { return B / 2 + 256; }
     static constexpr uint32_t kMaxGroups = kBanks * kPrefill / 2 + 256;  // the group table's capacity: group_cap(kBanks * kPrefill)
