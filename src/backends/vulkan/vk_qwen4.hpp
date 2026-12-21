@@ -672,6 +672,15 @@ private:
     // those reads hit the page cache instead of the disk: without madvise (Windows) a cold table on a hard disk costs
     // 131 ms a token in row faults (RX 6600, Qwen4-35B-A3B UD-IQ4_XS on an HDD; 0.04 ms once cached).
     void warm_host_tables();
+    // copy_experts_private: the routed experts' private copies (src: the file's bytes), which host_ptr / host_expert read
+    struct HostCopy { const char * src; size_t bytes; const char * copy; };
+    std::vector<HostCopy> host_copies_;
+    void copy_experts_private();
+    const char * host_ptr(const void * p) const;
+    GgufBytes host_expert(const std::string & name, uint64_t e) const {
+        const auto b = map_.expert(name, e);
+        return {host_ptr(b.data), b.size};
+    }
 
     // ---- PLE sorted-LBA parallel NCQ prefetch + host dequant ----
     void advise_ple_rows(const std::vector<int32_t> & rows) const;

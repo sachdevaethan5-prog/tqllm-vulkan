@@ -701,16 +701,66 @@ void VulkanQwen4::warm_host_tables() {
     for (auto & t : pool) t.join();
     std::cerr << "q4vk: read " << (done >> 20) << " MiB of n-gram table and experts into memory in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
-    // the transfer queue reads the experts in place: prompt uploads skip the copy into staging, which shares the memory
-    // bandwidth with the transfer itself
-    std::vector<std::pair<const void *, size_t>> ranges;
-    for (const auto & [m, t] : list)
-        if (m == &map_) {
-            const auto v = m->tensor(t);
-            ranges.push_back({v.data, v.size});
+    if (dev_.host_import()) copy_experts_private();
+}
+
+// A private copy of the routed experts in memory the card reads in place: prompt uploads on the transfer queue then skip
+// the CPU copy into staging, which shares the memory bus with the transfer itself (126 GB each way on a 22K-token prompt).
+// The file's pages for them are dropped, so memory use stays the same.
+void VulkanQwen4::copy_experts_private() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    size_t total = 0;
+    for (int l = 0; l < layers_; ++l) {
+        const std::string pre = "blk." + std::to_string(l) + ".";
+        GgufBytes v[3];
+        size_t off[3] = {0, 0, 0}, bytes = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (!map_.file().tensors.count(pre + names[i])) continue;
+            v[i] = map_.tensor(pre + names[i]);
+            off[i] = bytes;
+            bytes += (v[i].size + 65535) & ~size_t(65535);
         }
-    if (const size_t got = dev_.import_host(ranges))
-        std::cerr << "q4vk: the card reads " << (got >> 20) << " MiB of experts straight from memory\n";
+        if (!bytes) continue;
+        char * blk = dev_.host_block(bytes);
+        std::vector<std::thread> pool;
+        for (int i = 0; i < 3; ++i)
+            for (int w = 0; w < 2 && v[i].size; ++w)
+                pool.emplace_back([&, i, w] {
+                    const size_t half = (v[i].size / 2 + 4095) & ~size_t(4095), a = w ? half : 0, b = w ? v[i].size : half;
+                    if (a < b) std::memcpy(blk + off[i] + a, v[i].data + a, b - a);
+                });
+        for (auto & t : pool) t.join();
+        if (dev_.import_host({{blk, bytes}}) < bytes) {
+            dev_.drop_host_block(blk);
+            std::cerr << "q4vk: the driver stopped importing expert copies at layer " << l << "; the rest are staged\n";
+            break;
+        }
+        for (int i = 0; i < 3; ++i)
+            if (v[i].size) {
+                host_copies_.push_back({v[i].data, v[i].size, blk + off[i]});
+                map_.release_tensor(pre + names[i]);
+            }
+        total += bytes;
+    }
+    std::sort(host_copies_.begin(), host_copies_.end(), [](const HostCopy & a, const HostCopy & b) { return a.src < b.src; });
+    for (size_t l = 0; l < banks_cpu_.size(); ++l) {
+        auto & b = banks_cpu_[l];
+        b.gate = reinterpret_cast<const uint8_t *>(host_ptr(b.gate));
+        b.up = reinterpret_cast<const uint8_t *>(host_ptr(b.up));
+        b.down = reinterpret_cast<const uint8_t *>(host_ptr(b.down));
+    }
+    if (total)
+        std::cerr << "q4vk: " << (total >> 20) << " MiB of experts in memory the card reads directly (copied in "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s)\n";
+}
+
+const char * VulkanQwen4::host_ptr(const void * p) const {
+    const char * c = static_cast<const char *>(p);
+    auto it = std::upper_bound(host_copies_.begin(), host_copies_.end(), c, [](const char * v, const HostCopy & h) { return v < h.src; });
+    if (it == host_copies_.begin()) return c;
+    --it;
+    return c < it->src + it->bytes ? it->copy + (c - it->src) : c;
 }
 
 void VulkanQwen4::advise_ple_rows(const std::vector<int32_t> & rows) const {
@@ -795,7 +845,7 @@ void VulkanQwen4::route(Layer & L) {
             L.expert_in[size_t(s)] = e;
             L.slot_of[size_t(e)] = s;
             for (int i = 0; i < 3; ++i) {
-                const auto b = map_.expert(p + names[i], uint64_t(e));
+                const auto b = host_expert(p + names[i], uint64_t(e));
                 copies.push_back({size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes});
             }
         }
@@ -952,7 +1002,7 @@ void VulkanQwen4::route_batch(Layer & L, uint32_t n, uint32_t max_groups, bool c
                 L.expert_in[size_t(s)] = e;
                 L.slot_of[size_t(e)] = s;
                 for (int i = 0; i < 3; ++i) {
-                    const auto b = map_.expert(p + names[i], uint64_t(e));
+                    const auto b = host_expert(p + names[i], uint64_t(e));
                     copies.push_back({size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes});
                 }
             }
@@ -1070,7 +1120,7 @@ void VulkanQwen4::route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_gra
                 L.expert_in[size_t(s)] = e;
                 L.slot_of[size_t(e)] = s;
                 for (int i = 0; i < 3; ++i) {
-                    const auto b = map_.expert(p + names[i], uint64_t(e));
+                    const auto b = host_expert(p + names[i], uint64_t(e));
                     copies.push_back({size_t(s) * L.slot_bytes + L.part[i].at, b.data, L.part[i].bytes});
                 }
             }

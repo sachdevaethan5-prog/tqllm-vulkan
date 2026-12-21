@@ -219,6 +219,7 @@ Device::~Device() {
         vkDestroyBuffer(device_, r.buffer, nullptr);
         vkFreeMemory(device_, r.memory, nullptr);
     }
+    for (const auto & b : host_blocks_) ::operator delete(b.first, std::align_val_t(std::max<size_t>(import_align_, 65536)));
     if (xqueue_) {
         for (auto f : xfence_) vkDestroyFence(device_, f, nullptr);
         vkFreeCommandBuffers(device_, xpool_, kXPieces, xcmd_);
@@ -350,6 +351,25 @@ void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t 
         done += n;
     }
 }
+char * Device::host_block(size_t bytes) {
+    char * p = static_cast<char *>(::operator new(bytes, std::align_val_t(std::max<size_t>(import_align_, 65536))));
+    host_blocks_.push_back({p, bytes});
+    return p;
+}
+void Device::drop_host_block(char * p) {
+    auto blk = std::find_if(host_blocks_.begin(), host_blocks_.end(), [&](const auto & b) { return b.first == p; });
+    if (blk == host_blocks_.end()) return;
+    for (auto it = host_regions_.begin(); it != host_regions_.end();) {
+        if (it->begin >= p && it->begin < p + blk->second) {
+            vkDestroyBuffer(device_, it->buffer, nullptr);
+            vkFreeMemory(device_, it->memory, nullptr);
+            it = host_regions_.erase(it);
+        } else ++it;
+    }
+    host_blocks_.erase(blk);
+    ::operator delete(p, std::align_val_t(std::max<size_t>(import_align_, 65536)));
+}
+
 int Device::host_region(const void * p, size_t bytes) const {
     const char * c = static_cast<const char *>(p);
     auto it = std::upper_bound(host_regions_.begin(), host_regions_.end(), c,
@@ -361,7 +381,7 @@ int Device::host_region(const void * p, size_t bytes) const {
 
 size_t Device::import_host(const std::vector<std::pair<const void *, size_t>> & ranges) {
     if (!host_import_ || !xqueue_) return 0;
-    // whole aligned pages, overlapping or touching ranges merged (each page imported once), cut into pieces of at most 1 GiB
+    // whole aligned pages, overlapping ranges merged (each page imported once; separate allocations stay apart), cut into pieces of at most 1 GiB
     const uintptr_t al = uintptr_t(import_align_);
     std::vector<std::pair<uintptr_t, uintptr_t>> pages;
     for (const auto & [p, n] : ranges) {
@@ -372,7 +392,7 @@ size_t Device::import_host(const std::vector<std::pair<const void *, size_t>> & 
     std::sort(pages.begin(), pages.end());
     std::vector<std::pair<uintptr_t, uintptr_t>> merged;
     for (const auto & r : pages) {
-        if (!merged.empty() && r.first <= merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
+        if (!merged.empty() && r.first < merged.back().second) merged.back().second = std::max(merged.back().second, r.second);
         else merged.push_back(r);
     }
     const uintptr_t piece = uintptr_t(1) << 30;
@@ -432,21 +452,6 @@ size_t Device::import_host(const std::vector<std::pair<const void *, size_t>> & 
             for (int k = 0; k < nt && !ok; ++k)
                 if ((ok = import_one(lo, size, types[k])) && k == 1) { types[0] = types[1]; nt = 1; }
             if (!ok) {
-                if (debug_on("profile")) {  // does the driver take private memory (a copy of the experts) instead?
-                    void * probe = ::operator new(size_t(16) << 20, std::align_val_t(import_align_));
-                    const bool priv = import_one(reinterpret_cast<uintptr_t>(probe), size_t(16) << 20, types[0]);
-                    std::fprintf(stderr, "vk: a private allocation imports: %s\n", priv ? "yes" : "no");
-                    if (priv) {
-                        for (auto it = host_regions_.begin(); it != host_regions_.end(); ++it)
-                            if (it->begin == static_cast<const char *>(probe)) {
-                                vkDestroyBuffer(device_, it->buffer, nullptr);
-                                vkFreeMemory(device_, it->memory, nullptr);
-                                host_regions_.erase(it);
-                                break;
-                            }
-                    }
-                    ::operator delete(probe, std::align_val_t(import_align_));
-                }
                 std::fprintf(stderr, "vk: the driver would not import %zu MiB of host memory at %zu MiB (expert uploads after it are staged)\n",
                              size >> 20, done >> 20);
                 return done;

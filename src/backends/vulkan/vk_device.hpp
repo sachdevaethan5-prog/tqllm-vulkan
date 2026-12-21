@@ -118,6 +118,11 @@ public:
     // let the transfer queue read these host ranges directly (VK_EXT_external_memory_host; the pages stay locked in memory):
     // upload_async copies a region inside one straight from it, with no staging copy. Returns the bytes imported.
     size_t import_host(const std::vector<std::pair<const void *, size_t>> & ranges);
+    // import_host takes private memory (AMD on Windows will not take a file's mapped view): aligned host blocks the device
+    // owns and frees after their imports
+    bool host_import() const { return host_import_ && xqueue_; }
+    char * host_block(size_t bytes);
+    void drop_host_block(char * p);
     void download(const Buffer & src, size_t offset, void * dst, size_t bytes);
     void fill_zero(const Buffer & dst);
     const Pipeline & pipeline(const std::string & name);  // built-in shader by name (vk_shaders.hpp), built on first use
@@ -163,6 +168,7 @@ private:
     // import_host: host memory the transfer queue reads in place, sorted by `begin`
     struct HostRegion { const char * begin; size_t bytes; VkBuffer buffer; VkDeviceMemory memory; };
     std::vector<HostRegion> host_regions_;
+    std::vector<std::pair<char *, size_t>> host_blocks_;
     bool host_import_ = false;
     size_t import_align_ = 4096;
     PFN_vkGetMemoryHostPointerPropertiesEXT host_ptr_props_ = nullptr;
