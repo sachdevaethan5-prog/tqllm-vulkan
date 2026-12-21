@@ -110,7 +110,7 @@ public:
     void upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, bool wait = true);
     // a transfer-only queue next to the compute queue: upload_async's copies run while the card computes
     bool async_copies() const { return xqueue_ != VK_NULL_HANDLE; }
-    // copy all regions into dst on the transfer queue (its own two staging buffers; the CPU copy into staging overlaps the
+    // copy all regions into dst on the transfer queue (its own ring of staging pieces; the CPU copy into staging overlaps the
     // GPU's work); returns the value Graph::submit_after waits for (0: nothing to copy). The caller keeps every slot a
     // running compute pass reads out of `ops`.
     uint64_t upload_async(const Buffer & dst, const std::vector<CopyOp> & ops);
@@ -148,11 +148,14 @@ private:
     uint32_t xfamily_ = UINT32_MAX;
     VkQueue xqueue_ = VK_NULL_HANDLE;
     VkCommandPool xpool_ = VK_NULL_HANDLE;
-    VkCommandBuffer xcmd_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkFence xfence_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    bool xpending_[2] = {false, false};
+    // a ring of small staging pieces: the card copies one while the CPU fills the next
+    static constexpr int kXPieces = 8;
+    static constexpr size_t kXPiece = size_t(16) << 20;
+    VkCommandBuffer xcmd_[kXPieces] = {};
+    VkFence xfence_[kXPieces] = {};
+    bool xpending_[kXPieces] = {};
     int xnext_ = 0;
-    Buffer xstage_[2];
+    Buffer xstage_[kXPieces];
     VkSemaphore copy_sem_ = VK_NULL_HANDLE;
     uint64_t copy_val_ = 0;
     VkQueryPool queries_ = VK_NULL_HANDLE;

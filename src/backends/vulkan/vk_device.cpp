@@ -164,7 +164,7 @@ Device::Device(int index) {
         xpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; xpi.queueFamilyIndex = xfamily_;
         check(vkCreateCommandPool(device_, &xpi, nullptr, &xpool_), "vkCreateCommandPool(transfer)");
         VkCommandBufferAllocateInfo xai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        xai.commandPool = xpool_; xai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; xai.commandBufferCount = 2;
+        xai.commandPool = xpool_; xai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; xai.commandBufferCount = kXPieces;
         check(vkAllocateCommandBuffers(device_, &xai, xcmd_), "vkAllocateCommandBuffers(transfer)");
         for (auto & f : xfence_) check(vkCreateFence(device_, &fci, nullptr, &f), "vkCreateFence(transfer)");
         VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
@@ -172,7 +172,7 @@ Device::Device(int index) {
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         sci.pNext = &sti;
         check(vkCreateSemaphore(device_, &sci, nullptr, &copy_sem_), "vkCreateSemaphore(timeline)");
-        for (auto & b : xstage_) b = host_buffer(kStaging);
+        for (auto & b : xstage_) b = host_buffer(kXPiece);
     }
     staging_ = host_buffer(kStaging);
     staging2_ = host_buffer(kStaging);
@@ -191,7 +191,7 @@ Device::~Device() {
     vkDestroyQueryPool(device_, queries_, nullptr);
     if (xqueue_) {
         for (auto f : xfence_) vkDestroyFence(device_, f, nullptr);
-        vkFreeCommandBuffers(device_, xpool_, 2, xcmd_);
+        vkFreeCommandBuffers(device_, xpool_, kXPieces, xcmd_);
         vkDestroyCommandPool(device_, xpool_, nullptr);
         vkDestroySemaphore(device_, copy_sem_, nullptr);
     }
@@ -327,11 +327,11 @@ uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & op
         return 0;
     }
     for (const auto & op : ops)
-        if (op.dst_offset + op.bytes > dst.bytes || op.bytes > kStaging) throw std::out_of_range("Vulkan upload_async: region past the buffer or the staging size");
+        if (op.dst_offset + op.bytes > dst.bytes || op.bytes > kXPiece) throw std::out_of_range("Vulkan upload_async: region past the buffer or the staging size");
     size_t i = 0;
     while (i < ops.size()) {
         const int cur = xnext_;
-        xnext_ ^= 1;
+        xnext_ = (xnext_ + 1) % kXPieces;
         if (xpending_[cur]) {  // its last copy has read the staging buffer
             check(wait_fence(device_, xfence_[cur]), "vkWaitForFences(transfer)");
             check(vkResetFences(device_, 1, &xfence_[cur]), "vkResetFences(transfer)");
@@ -339,7 +339,7 @@ uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & op
         }
         std::vector<VkBufferCopy> regions;
         size_t pos = 0, j = i;
-        for (; j < ops.size() && pos + ops[j].bytes <= kStaging; ++j) {
+        for (; j < ops.size() && pos + ops[j].bytes <= kXPiece; ++j) {
             regions.push_back(VkBufferCopy{pos, dst.base + ops[j].dst_offset, ops[j].bytes});
             pos += ops[j].bytes;
         }
