@@ -45,8 +45,9 @@ agent use.
 ### 3. Faster prompt reading on a small card
 
 - The prompt is processed one layer at a time over up to eight 256-token chunks (2048 tokens), so each layer's experts are copied to
-  the card once for the whole prompt instead of once per chunk. The short leftover chunks join the same pass, and all
-  the GPU command lists are recorded once at load.
+  the card once for the whole prompt instead of once per chunk. The short leftover chunks (128, 64 and 16 tokens) join
+  the same pass, and the GPU command lists are recorded once at load. Before the 16-token chunks joined, the last up
+  to 63 tokens of every agent turn ran as separate passes that copied their missed experts again, layer by layer.
 - Attention over a batch runs one workgroup per KV head and token.
 - Expert copies run on the card's copy engine while it computes (section 7).
 
@@ -128,6 +129,7 @@ Same PC (RX 6600 8 GB, Ryzen 5 5600X3D, 48 GB RAM), Qwen4-35B-A3B UD-IQ4_XS with
 | Reading a new prompt | 99 tok/s (2,284 tokens) | 540 tok/s (7.5K and 22K tokens) | about 5.5x |
 | Reading a new 22,353-token prompt | 105 s (December 20 build) | 41.6 s | 2.5x |
 | First token of a follow-up or same-system-prompt request | about 18 s | 0.2 to 0.7 s | 25x or more |
+| Agent turn adding about 750 tokens (reply + tool output) to a 12K to 16K-token conversation, prompt part | not measured | 2.4 to 2.9 s | |
 | OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
 | OpenCode agent task "atomic ledger update" | 48.0 s | 35.7 s | 1.3x |
 

@@ -21,6 +21,7 @@ Qwen4-35B-A3B UD-IQ4_XS (about 18 GB) with the DFlash2 Q8_0 drafter, 24K context
 | Reading a new prompt | 99 tok/s (2,284 tokens) | 540 tok/s (7.5K and 22K tokens) | about 5.5x |
 | Reading a new 22,353-token prompt | 105 s | 41.6 s | 2.5x |
 | First token of a follow-up message | about 18 s | 0.2 to 0.7 s | 25x or more |
+| Agent turn adding about 750 tokens to a 12K to 16K-token conversation, prompt part | not measured | 2.4 to 2.9 s | |
 | GPU time per 8-token verify step | 99 ms | 45 ms | 2.2x |
 | OpenCode agent task "configuration precedence" | 44.8 s | 27.9 s | 1.6x |
 | OpenCode agent task "atomic ledger update" | 48.0 s | 35.7 s | 1.3x |
