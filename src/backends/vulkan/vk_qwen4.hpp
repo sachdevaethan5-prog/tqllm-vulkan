@@ -678,8 +678,8 @@ private:
     void dequant_ple_rows(const std::vector<int32_t> & rows, float * out) const;
     void gather_ple_rows(const std::vector<int32_t> & rows, float * out) const;
 
-    // ---- LFU+LRU victim slot picker (never evicts a slot stamped == clock_) ----
-    int pick_victim(const Layer & L) const;
+    // ---- LFU+LRU victim slot picker (never evicts a slot stamped == clock_, nor one stamped == busy: a running pass's) ----
+    int pick_victim(const Layer & L, uint64_t busy = 0) const;
 
     // ---- routing (host, between graphs): softmax top-k over the router logits, renormalised; misses uploaded ----
     void route(Layer & L);

@@ -78,6 +78,13 @@ Device::Device(int index) {
     if (family_ == UINT32_MAX)
         for (uint32_t i = 0; i < qn; ++i) if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { family_ = i; break; }
     if (family_ == UINT32_MAX) throw std::runtime_error("Vulkan: no compute queue");
+    // a transfer-only family (AMD's SDMA engines): expert uploads on it run while the compute queue works
+    if (!debug_on("sync_uploads"))
+        for (uint32_t i = 0; i < qn; ++i)
+            if ((qf[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qf[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
+                xfamily_ = i;
+                break;
+            }
 
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -89,6 +96,8 @@ Device::Device(int index) {
         throw std::runtime_error("Vulkan: device lacks 8/16-bit storage or int8/int16 shader types");
     VkPhysicalDeviceVulkan12Features w12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     w12.storageBuffer8BitAccess = VK_TRUE; w12.shaderInt8 = VK_TRUE;
+    if (!f12.timelineSemaphore) xfamily_ = UINT32_MAX;
+    if (xfamily_ != UINT32_MAX) w12.timelineSemaphore = VK_TRUE;
     VkPhysicalDeviceVulkan11Features w11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     w11.storageBuffer16BitAccess = VK_TRUE; w11.pNext = &w12;
     VkPhysicalDeviceFeatures2 want{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -129,10 +138,11 @@ Device::Device(int index) {
         }
     }
     const float prio = 1.f;
-    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-    qci.queueFamilyIndex = family_; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qci[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    qci[0].queueFamilyIndex = family_; qci[0].queueCount = 1; qci[0].pQueuePriorities = &prio;
+    qci[1].queueFamilyIndex = xfamily_; qci[1].queueCount = 1; qci[1].pQueuePriorities = &prio;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.pNext = &want; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    dci.pNext = &want; dci.queueCreateInfoCount = xfamily_ != UINT32_MAX ? 2u : 1u; dci.pQueueCreateInfos = qci;
     dci.enabledExtensionCount = uint32_t(exts.size()); dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
     check(vkCreateDevice(phys_, &dci, nullptr, &device_), "vkCreateDevice");
     vkGetDeviceQueue(device_, family_, 0, &queue_);
@@ -148,6 +158,22 @@ Device::Device(int index) {
     VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpi.queryType = VK_QUERY_TYPE_TIMESTAMP; qpi.queryCount = kQueries;
     check(vkCreateQueryPool(device_, &qpi, nullptr, &queries_), "vkCreateQueryPool");
+    if (xfamily_ != UINT32_MAX) {
+        vkGetDeviceQueue(device_, xfamily_, 0, &xqueue_);
+        VkCommandPoolCreateInfo xpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        xpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; xpi.queueFamilyIndex = xfamily_;
+        check(vkCreateCommandPool(device_, &xpi, nullptr, &xpool_), "vkCreateCommandPool(transfer)");
+        VkCommandBufferAllocateInfo xai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        xai.commandPool = xpool_; xai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; xai.commandBufferCount = 2;
+        check(vkAllocateCommandBuffers(device_, &xai, xcmd_), "vkAllocateCommandBuffers(transfer)");
+        for (auto & f : xfence_) check(vkCreateFence(device_, &fci, nullptr, &f), "vkCreateFence(transfer)");
+        VkSemaphoreTypeCreateInfo sti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        sti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE; sti.initialValue = 0;
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        sci.pNext = &sti;
+        check(vkCreateSemaphore(device_, &sci, nullptr, &copy_sem_), "vkCreateSemaphore(timeline)");
+        for (auto & b : xstage_) b = host_buffer(kStaging);
+    }
     staging_ = host_buffer(kStaging);
     staging2_ = host_buffer(kStaging);
 }
@@ -163,6 +189,12 @@ Device::~Device() {
         vkDestroyShaderModule(device_, p->module, nullptr);
     }
     vkDestroyQueryPool(device_, queries_, nullptr);
+    if (xqueue_) {
+        for (auto f : xfence_) vkDestroyFence(device_, f, nullptr);
+        vkFreeCommandBuffers(device_, xpool_, 2, xcmd_);
+        vkDestroyCommandPool(device_, xpool_, nullptr);
+        vkDestroySemaphore(device_, copy_sem_, nullptr);
+    }
     for (auto f : batch_fence_) vkDestroyFence(device_, f, nullptr);
     vkDestroyFence(device_, fence_, nullptr);
     vkFreeCommandBuffers(device_, cmd_pool_, 2, batch_cmd_);
@@ -187,6 +219,12 @@ Buffer Device::make(size_t bytes, VkMemoryPropertyFlags want, VkMemoryPropertyFl
     bci.size = std::max<size_t>(bytes, 16);
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    const uint32_t fams[2] = {family_, xfamily_};
+    if (xfamily_ != UINT32_MAX) {  // the transfer queue writes expert slots and reads staging: both families use every buffer
+        bci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bci.queueFamilyIndexCount = 2;
+        bci.pQueueFamilyIndices = fams;
+    }
     check(vkCreateBuffer(device_, &bci, nullptr, &b.buffer), "vkCreateBuffer");
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device_, b.buffer, &req);
@@ -281,6 +319,70 @@ void Device::upload(const Buffer & dst, size_t offset, const void * src, size_t 
         end_once(cmd);
         done += n;
     }
+}
+uint64_t Device::upload_async(const Buffer & dst, const std::vector<CopyOp> & ops) {
+    if (ops.empty()) return 0;
+    if (!xqueue_) {  // no transfer queue: the batched upload on the compute queue (ordered before the next submission)
+        upload_batch(dst, ops, false);
+        return 0;
+    }
+    for (const auto & op : ops)
+        if (op.dst_offset + op.bytes > dst.bytes || op.bytes > kStaging) throw std::out_of_range("Vulkan upload_async: region past the buffer or the staging size");
+    size_t i = 0;
+    while (i < ops.size()) {
+        const int cur = xnext_;
+        xnext_ ^= 1;
+        if (xpending_[cur]) {  // its last copy has read the staging buffer
+            check(wait_fence(device_, xfence_[cur]), "vkWaitForFences(transfer)");
+            check(vkResetFences(device_, 1, &xfence_[cur]), "vkResetFences(transfer)");
+            xpending_[cur] = false;
+        }
+        std::vector<VkBufferCopy> regions;
+        size_t pos = 0, j = i;
+        for (; j < ops.size() && pos + ops[j].bytes <= kStaging; ++j) {
+            regions.push_back(VkBufferCopy{pos, dst.base + ops[j].dst_offset, ops[j].bytes});
+            pos += ops[j].bytes;
+        }
+        {
+            const auto f0 = std::chrono::steady_clock::now();
+            char * st = static_cast<char *>(xstage_[cur].mapped);
+            const size_t n = j - i;
+            const unsigned nt = pos >= (size_t(8) << 20) ? 4u : 1u;
+            auto work = [&](unsigned k) {
+                for (size_t r = k; r < n; r += nt) std::memcpy(st + regions[r].srcOffset, ops[i + r].src, ops[i + r].bytes);
+            };
+            if (nt == 1) work(0);
+            else {
+                std::vector<std::thread> th;
+                for (unsigned k = 1; k < nt; ++k) th.emplace_back(work, k);
+                work(0);
+                for (auto & t : th) t.join();
+            }
+            fill_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
+        }
+        VkCommandBuffer cmd = xcmd_[cur];
+        check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer(transfer)");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer(transfer)");
+        vkCmdCopyBuffer(cmd, xstage_[cur].buffer, dst.buffer, uint32_t(regions.size()), regions.data());
+        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(transfer)");
+        // each copy also waits for the one before it, so the timeline only rises
+        const uint64_t prev = copy_val_, next = ++copy_val_;
+        VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ts.waitSemaphoreValueCount = 1; ts.pWaitSemaphoreValues = &prev;
+        ts.signalSemaphoreValueCount = 1; ts.pSignalSemaphoreValues = &next;
+        const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.pNext = &ts;
+        si.waitSemaphoreCount = 1; si.pWaitSemaphores = &copy_sem_; si.pWaitDstStageMask = &stage;
+        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        si.signalSemaphoreCount = 1; si.pSignalSemaphores = &copy_sem_;
+        check(vkQueueSubmit(xqueue_, 1, &si, xfence_[cur]), "vkQueueSubmit(transfer)");
+        xpending_[cur] = true;
+        i = j;
+    }
+    return copy_val_;
 }
 void Device::upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, bool wait) {
     if (ops.empty()) return;
@@ -547,6 +649,24 @@ void Graph::finish() {
     if (dirty_) barrier();
     check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
     open_ = false;
+}
+void Graph::submit_after(uint64_t copy) {
+    finish();
+    if (!fence_) {
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(vkCreateFence(d_.device_, &fci, nullptr, &fence_), "vkCreateFence");
+    }
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd_;
+    VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (copy && d_.copy_sem_) {
+        ts.waitSemaphoreValueCount = 1; ts.pWaitSemaphoreValues = &copy;
+        si.waitSemaphoreCount = 1; si.pWaitSemaphores = &d_.copy_sem_; si.pWaitDstStageMask = &stage;
+        si.pNext = &ts;
+    }
+    check(vkQueueSubmit(d_.queue_, 1, &si, fence_), "vkQueueSubmit(after copies)");
+    pending_ = true;
 }
 void Graph::run() {
     finish();

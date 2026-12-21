@@ -65,6 +65,9 @@ public:
     // submit with the graph's own fence; wait() blocks until that submission is done
     void submit_fenced();
     void wait();
+    // submit with the graph's fence once the copies up to `copy` (an upload_async value; 0: none) have landed; wait() blocks
+    // until it is done
+    void submit_after(uint64_t copy);
     size_t dispatches() const { return dispatches_; }
     size_t barriers() const { return barriers_; }  // barriers recorded so far
     uint64_t id() const { return id_; }            // unique per graph in the process
@@ -105,6 +108,12 @@ public:
     struct CopyOp { size_t dst_offset; const void * src; size_t bytes; };
     // copy all regions into staging and issue one batched transfer + compute barrier (async when wait=false; drains before next use)
     void upload_batch(const Buffer & dst, const std::vector<CopyOp> & ops, bool wait = true);
+    // a transfer-only queue next to the compute queue: upload_async's copies run while the card computes
+    bool async_copies() const { return xqueue_ != VK_NULL_HANDLE; }
+    // copy all regions into dst on the transfer queue (its own two staging buffers; the CPU copy into staging overlaps the
+    // GPU's work); returns the value Graph::submit_after waits for (0: nothing to copy). The caller keeps every slot a
+    // running compute pass reads out of `ops`.
+    uint64_t upload_async(const Buffer & dst, const std::vector<CopyOp> & ops);
     void download(const Buffer & src, size_t offset, void * dst, size_t bytes);
     void fill_zero(const Buffer & dst);
     const Pipeline & pipeline(const std::string & name);  // built-in shader by name (vk_shaders.hpp), built on first use
@@ -135,6 +144,17 @@ private:
     int batch_next_ = 0;
     void wait_batch(int i);
     void wait_batches() { wait_batch(0); wait_batch(1); }
+    // upload_async: the transfer queue, its two staging buffers and command buffers, and the copy timeline
+    uint32_t xfamily_ = UINT32_MAX;
+    VkQueue xqueue_ = VK_NULL_HANDLE;
+    VkCommandPool xpool_ = VK_NULL_HANDLE;
+    VkCommandBuffer xcmd_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkFence xfence_[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    bool xpending_[2] = {false, false};
+    int xnext_ = 0;
+    Buffer xstage_[2];
+    VkSemaphore copy_sem_ = VK_NULL_HANDLE;
+    uint64_t copy_val_ = 0;
     VkQueryPool queries_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_{};
     Buffer staging_, staging2_;

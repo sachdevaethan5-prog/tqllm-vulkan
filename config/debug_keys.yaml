@@ -482,6 +482,9 @@ keys:
   - name: stream_group
     value: "N"
     doc: "a draft-ahead verify submits every N layers, default 4"
+  - name: sync_uploads
+    value: ""
+    doc: "Vulkan: no transfer queue; prefill expert uploads run between expert passes on the compute queue instead of during them"
   - name: tf_dump
     value: "FILE"
     doc: "teacher-forced argmax per prompt position"

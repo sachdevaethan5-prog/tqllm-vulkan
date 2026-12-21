@@ -733,12 +733,12 @@ void VulkanQwen4::gather_ple_rows(const std::vector<int32_t> & rows, float * out
     dequant_ple_rows(rows, out);
 }
 
-int VulkanQwen4::pick_victim(const Layer & L) const {
+int VulkanQwen4::pick_victim(const Layer & L, uint64_t busy) const {
     int best = -1;
     uint32_t best_f = UINT32_MAX;
     uint64_t best_t = UINT64_MAX;
     for (int i = 0; i < L.slots; ++i) {
-        if (L.stamp[size_t(i)] == clock_) continue;
+        if (L.stamp[size_t(i)] == clock_ || (busy && L.stamp[size_t(i)] == busy)) continue;
         const int oe = L.expert_in[size_t(i)];
         if (oe < 0) return i;
         const uint32_t f = L.freq[size_t(oe)];
@@ -1020,27 +1020,42 @@ void VulkanQwen4::route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_gra
     });
     const std::string p = "blk." + std::to_string(&L - L_.data()) + ".";
     const char * names[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+    // The passes: the resident experts first, then the misses in passes of at most `chunk`. With a transfer queue the next
+    // pass's experts copy into slots the running pass does not read while it computes, so the first pass leaves `chunk`
+    // slots free when there are misses left over.
+    const bool async = dev_.async_copies();
+    const size_t cap = size_t(L.slots);
+    const size_t chunk = async ? std::max<size_t>(1, cap / 2) : std::max<size_t>(16, cap / 4);
+    std::vector<int> first = res_exps;
+    size_t next_miss = 0;
+    {
+        const size_t room = cap > first.size() ? cap - first.size() : 0;
+        next_miss = std::min(miss_exps.size(), room);
+        if (async && next_miss < miss_exps.size()) next_miss = room > chunk ? room - chunk : 0;
+        first.insert(first.end(), miss_exps.begin(), miss_exps.begin() + ptrdiff_t(next_miss));
+    }
+    struct Pass { std::vector<int> exps; uint64_t clock = 0, copy = 0; std::vector<int> tail_slots; bool tail = false; };
     uint64_t pass1_clock = 0;
-    auto run_pass = [&](const std::vector<int> & exps, bool is_tail) {
-        if (exps.empty()) return;
+    // give pass `ps` slots, evicting none the running pass (stamp `busy`, 0: none) reads, and start its copies
+    auto plan = [&](Pass & ps, bool tail, uint64_t busy) {
         const auto tp0 = stats_on_ ? clk::now() : clk::time_point{};
+        ps.tail = tail;
         ++clock_;
-        if (!is_tail) pass1_clock = clock_;
-        for (int e : exps) {
+        ps.clock = clock_;
+        if (!tail) pass1_clock = clock_;
+        for (int e : ps.exps) {
             const int s = L.slot_of[size_t(e)];
             if (s >= 0) L.stamp[size_t(s)] = clock_;
         }
         std::vector<vk::Device::CopyOp> copies;
-        copies.reserve(exps.size() * 3);
-        std::vector<int> tail_slots;
-        if (is_tail) tail_slots.reserve(exps.size());
-        for (int e : exps) {
+        copies.reserve(ps.exps.size() * 3);
+        for (int e : ps.exps) {
             int s = L.slot_of[size_t(e)];
             const size_t n_asg = by_exp[size_t(e)].size();
             picks_ += n_asg;
             if (s >= 0) hits_ += n_asg;
             else {
-                s = pick_victim(L);
+                s = pick_victim(L, busy);
                 if (L.expert_in[size_t(s)] >= 0) L.slot_of[size_t(L.expert_in[size_t(s)])] = -1;
                 L.expert_in[size_t(s)] = e;
                 L.slot_of[size_t(e)] = s;
@@ -1050,21 +1065,39 @@ void VulkanQwen4::route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_gra
                 }
             }
             L.stamp[size_t(s)] = clock_;
-            if (is_tail) tail_slots.push_back(s);
+            if (tail) ps.tail_slots.push_back(s);
         }
+        if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tp0).count();
         if (!copies.empty()) {
-            // profile: wait for the copy, so the upload and the expert compute time apart
+            // profile, synchronous copies: wait for the copy, so the upload and the expert compute time apart
             const auto tu0 = stats_on_ ? clk::now() : clk::time_point{};
-            dev_.upload_batch(L.pool, copies, stats_on_);
+            if (async) ps.copy = dev_.upload_async(L.pool, copies);
+            else dev_.upload_batch(L.pool, copies, stats_on_);
             if (stats_on_) {
                 pf_upload_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tu0).count();
                 for (const auto & c : copies) pf_bytes_ += c.bytes;
             }
         }
+    };
+    // the misses the next pass can take now: up to `chunk`, and no more than the slots the running pass leaves
+    auto take_next = [&](uint64_t busy, Pass & ps) -> bool {
+        size_t avail = 0;
+        for (int i = 0; i < L.slots; ++i)
+            if (L.stamp[size_t(i)] != busy) ++avail;
+        const size_t n = std::min({chunk, avail, miss_exps.size() - next_miss});
+        if (n == 0) return false;
+        ps.exps.assign(miss_exps.begin() + ptrdiff_t(next_miss), miss_exps.begin() + ptrdiff_t(next_miss + n));
+        next_miss += n;
+        plan(ps, true, busy);
+        return true;
+    };
+    // write pass `ps`'s groups into the table (the previous pass has finished reading it) and start it
+    auto launch = [&](const Pass & ps) {
+        const auto tp0 = stats_on_ ? clk::now() : clk::time_point{};
         struct Grp { int slot; uint32_t cnt; uint32_t tok[16]; uint32_t asg[16]; };
         std::vector<Grp> gs;
-        gs.reserve(exps.size() + 32);
-        for (int e : exps) {
+        gs.reserve(ps.exps.size() + 32);
+        for (int e : ps.exps) {
             const int s = L.slot_of[size_t(e)];
             const auto & asgs = by_exp[size_t(e)];
             for (size_t off = 0; off < asgs.size(); off += 16) {
@@ -1096,9 +1129,19 @@ void VulkanQwen4::route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_gra
             }
             for (uint32_t g = ng; g < kMaxGroups; ++g) base_g[size_t(g) * 36 + 1] = 0u;
         }
+        if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tp0).count();
+        if (async) { exp_graph.submit_after(ps.copy); return; }
         const auto tg0 = stats_on_ ? clk::now() : clk::time_point{};
-        if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(tg0 - tp0).count();
         exp_graph.run();
+        if (stats_on_) {
+            const double ms = std::chrono::duration<double, std::milli>(clk::now() - tg0).count();
+            t_gpu_ms_ += ms;
+            pf_exp_ms_ += ms;
+        }
+    };
+    auto finish = [&](const Pass & ps) {
+        const auto tg0 = stats_on_ ? clk::now() : clk::time_point{};
+        if (async) exp_graph.wait();
         if (on_run) on_run(exp_graph);
         if (stats_on_) {
             const double ms = std::chrono::duration<double, std::milli>(clk::now() - tg0).count();
@@ -1106,23 +1149,24 @@ void VulkanQwen4::route_and_run_experts_p(Layer & L, uint32_t B, Graph & exp_gra
             pf_exp_ms_ += ms;
             ++pf_passes_;
         }
-        if (is_tail && pass1_clock > 0) {
-            for (int s : tail_slots) L.stamp[size_t(s)] = pass1_clock - 1;
-        }
+        if (ps.tail && pass1_clock > 0)
+            for (int s : ps.tail_slots) L.stamp[size_t(s)] = pass1_clock - 1;
     };
     if (stats_on_) t_route_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
-    const size_t cap = size_t(L.slots);
-    std::vector<int> pass1 = res_exps;
-    size_t take_miss = 0;
-    if (pass1.size() < cap) {
-        take_miss = std::min(miss_exps.size(), cap - pass1.size());
-        pass1.insert(pass1.end(), miss_exps.begin(), miss_exps.begin() + ptrdiff_t(take_miss));
-    }
-    run_pass(pass1, false);
-    const size_t tail_cap = std::max<size_t>(16, cap / 4);
-    for (size_t off = take_miss; off < miss_exps.size(); off += tail_cap) {
-        const size_t end = std::min(miss_exps.size(), off + tail_cap);
-        run_pass(std::vector<int>(miss_exps.begin() + ptrdiff_t(off), miss_exps.begin() + ptrdiff_t(end)), true);
+    Pass cur;
+    if (!first.empty()) {
+        cur.exps = std::move(first);
+        plan(cur, false, 0);
+    } else if (!take_next(0, cur)) return;
+    launch(cur);
+    while (true) {
+        Pass nxt;
+        // the next pass's copies run while `cur` computes (synchronous copies: after it)
+        const bool early = async && take_next(cur.clock, nxt);
+        finish(cur);
+        if (!early && !take_next(0, nxt)) break;
+        launch(nxt);
+        cur = std::move(nxt);
     }
 }
 }  // namespace qwen4vk

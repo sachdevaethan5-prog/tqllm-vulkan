@@ -263,6 +263,7 @@ Generated from `config/debug_keys.yaml`.
 | `steps` |  | decode step timings |
 | `steptrace` |  | Flash-Next / Inkling: one line per decode step (slots, drafts, accepted tokens) to find where np N differs from np 1 |
 | `stream_group` | N | a draft-ahead verify submits every N layers, default 4 |
+| `sync_uploads` |  | Vulkan: no transfer queue; prefill expert uploads run between expert passes on the compute queue instead of during them |
 | `tf_dump` | FILE | teacher-forced argmax per prompt position |
 | `tq_gemm` | off | TQ3 / TQ4 weights: no batched GEMM path (A/B) |
 | `tree_chain` |  | tree verify as a chain |
