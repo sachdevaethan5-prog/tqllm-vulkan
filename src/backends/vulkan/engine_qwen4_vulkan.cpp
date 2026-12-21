@@ -140,6 +140,7 @@ void VulkanQwen4::begin_prompt(const std::vector<uint32_t> & prompt) {
     using clk = std::chrono::steady_clock;
     auto since = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
     double ph_resume = 0, ph_save = 0, ph_chunks = 0;
+    const double ple0 = t_ple_ms_, route0 = t_route_ms_;
     auto tph = clk::now();
     size_t i = resume_prompt(prompt);
     ph_resume = since(tph);
@@ -205,7 +206,8 @@ void VulkanQwen4::begin_prompt(const std::vector<uint32_t> & prompt) {
     }
     if (stats_on_)
         std::cerr << " [resume " << ph_resume << " ms, prefix saves " << ph_save << " ms, chunked prefill " << ph_chunks
-                  << " ms, the rest " << since(begin_t0_) - ph_resume - ph_save - ph_chunks << " ms]";
+                  << " ms, the rest " << since(begin_t0_) - ph_resume - ph_save - ph_chunks << " ms; PLE rows " << t_ple_ms_ - ple0
+                  << " ms, routing " << t_route_ms_ - route0 << " ms]";
     if (stats_on_) std::cerr << "\n";
 }
 

@@ -893,7 +893,11 @@ void VulkanQwen4::step_prefill_banks(const uint32_t * tokens, const uint32_t * r
                 for (uint32_t t = 0; t < rows[j]; ++t)
                     dequantize_host(embed_type_, emb_base + erb * tokens[at[j] + t], eout + size_t(t) * hidden_, hidden_);
             }
-            if (L_[size_t(l)].ple) dequant_ple_rows(ple_rows[j], static_cast<float *>(ple_in_.mapped));
+            if (L_[size_t(l)].ple) {
+                const auto tp = stats_on_ ? clk::now() : clk::time_point{};
+                dequant_ple_rows(ple_rows[j], static_cast<float *>(ple_in_.mapped));
+                if (stats_on_) t_ple_ms_ += std::chrono::duration<double, std::milli>(clk::now() - tp).count();
+            }
             const auto tg = stats_on_ ? clk::now() : clk::time_point{};
             (*gl[j])[size_t(l)]->run();
             if (stats_on_) {
