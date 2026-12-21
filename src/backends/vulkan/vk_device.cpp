@@ -8,6 +8,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <new>
 
 namespace tqllm::vk {
 
@@ -188,7 +189,16 @@ Device::Device(int index) {
         VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         sci.pNext = &sti;
         check(vkCreateSemaphore(device_, &sci, nullptr, &copy_sem_), "vkCreateSemaphore(timeline)");
-        for (auto & b : xstage_) b = host_buffer(kXPiece);
+        // write-combined (uncached) where the device has it: the CPU only writes these, and a cached write first reads the
+        // line, a third more memory traffic on a copy that shares the memory bus with the transfer itself
+        for (auto & b : xstage_) {
+            try {
+                b = make(kXPiece, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+            } catch (const std::exception &) {
+                b = host_buffer(kXPiece);
+            }
+        }
     }
     staging_ = host_buffer(kStaging);
     staging2_ = host_buffer(kStaging);
@@ -422,6 +432,21 @@ size_t Device::import_host(const std::vector<std::pair<const void *, size_t>> & 
             for (int k = 0; k < nt && !ok; ++k)
                 if ((ok = import_one(lo, size, types[k])) && k == 1) { types[0] = types[1]; nt = 1; }
             if (!ok) {
+                if (debug_on("profile")) {  // does the driver take private memory (a copy of the experts) instead?
+                    void * probe = ::operator new(size_t(16) << 20, std::align_val_t(import_align_));
+                    const bool priv = import_one(reinterpret_cast<uintptr_t>(probe), size_t(16) << 20, types[0]);
+                    std::fprintf(stderr, "vk: a private allocation imports: %s\n", priv ? "yes" : "no");
+                    if (priv) {
+                        for (auto it = host_regions_.begin(); it != host_regions_.end(); ++it)
+                            if (it->begin == static_cast<const char *>(probe)) {
+                                vkDestroyBuffer(device_, it->buffer, nullptr);
+                                vkFreeMemory(device_, it->memory, nullptr);
+                                host_regions_.erase(it);
+                                break;
+                            }
+                    }
+                    ::operator delete(probe, std::align_val_t(import_align_));
+                }
                 std::fprintf(stderr, "vk: the driver would not import %zu MiB of host memory at %zu MiB (expert uploads after it are staged)\n",
                              size >> 20, done >> 20);
                 return done;
