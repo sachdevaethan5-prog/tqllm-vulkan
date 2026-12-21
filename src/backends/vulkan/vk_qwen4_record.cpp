@@ -737,15 +737,29 @@ std::unique_ptr<Graph> VulkanQwen4::record_p_exp(int l, uint32_t B, bool stamp) 
     if (stamp) g->profile();
     const uint32_t H = uint32_t(hidden_);
     Layer & L = L_[size_t(l)];
-    experts_batch(*g, L, 0, mix_, eg_, H, B, group_cap(B)); g->parallel();
-    experts_batch(*g, L, 1, mix_, eu_, H, B, group_cap(B));
+    const bool q8 = experts_int8(L, B);
+    if (q8) {
+        quant_rows(*g, mix_, B, H, xqm_, kBanks * kPrefill);
+        g->barrier();
+        experts_batch_q(*g, L, 0, xqm_, B, kBanks * kPrefill, eg_, B); g->parallel();
+        experts_batch_q(*g, L, 1, xqm_, B, kBanks * kPrefill, eu_, B);
+    } else {
+        experts_batch(*g, L, 0, mix_, eg_, H, B, group_cap(B)); g->parallel();
+        experts_batch(*g, L, 1, mix_, eu_, H, B, group_cap(B));
+    }
     g->barrier();
     // a 2D grid past 65535 workgroups (a dispatch's limit): 1024 tokens x 8 x 512 is 65536
     const uint32_t n = uint32_t(B * 8 * eff_), groups = (n + 63) / 64;
     const uint32_t gx = groups <= 65535 ? groups : 32768, gy = (groups + gx - 1) / gx;
     g->dispatch(dev_.pipeline("silu_mul"), {eg_, eu_}, &n, 4, gx, gy);
     g->barrier();
-    experts_batch(*g, L, 2, eg_, ey_, uint32_t(eff_), B, group_cap(B));
+    if (q8) {
+        quant_rows(*g, eg_, B * 8u, uint32_t(eff_), xqg_, kBanks * kPrefill * 8u);
+        g->barrier();
+        experts_batch_q(*g, L, 2, xqg_, B * 8u, kBanks * kPrefill * 8u, ey_, B);
+    } else {
+        experts_batch(*g, L, 2, eg_, ey_, uint32_t(eff_), B, group_cap(B));
+    }
     g->finish();
     return g;
 }

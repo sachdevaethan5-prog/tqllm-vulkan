@@ -729,6 +729,37 @@ private:
                    {L.pool, in, out, tables_, Arg(L.grp_table, size_t(i) * part_stride, size_t(ng_max) * 36 * 4)}, push, sizeof(push),
                    (pt.rows + bm - 1u) / bm, 1, ng_max);
     }
+    // prefill experts on packed int8 dot products (mvxgq.comp): the gate / up input (B tokens x hidden) and the down input
+    // (B x 8 assignments x expert width) quantized by q8act, buffers sized for kBanks x kPrefill tokens
+    Buffer xqm_, xqg_;
+    bool experts_int8(const Layer & L, uint32_t B) const {
+        if (!dev_.int_dot() || B < kPrefill64 || B > kBanks * kPrefill) return false;
+        for (int i = 0; i < 3; ++i) {
+            const auto & pt = L.part[i];
+            if ((pt.type != GGML_IQ4_XS && pt.type != GGML_Q4_K) || pt.cols % 256u != 0u) return false;
+        }
+        return true;
+    }
+    // q8act over rows x cols of `in` into `q` (room for max_rows): codes first, then max_rows x cols / 32 scales and the
+    // rows' sums after their scales
+    static size_t xq_codes_bytes(uint32_t max_rows, uint32_t cols) { return size_t(max_rows) * cols; }
+    void quant_rows(Graph & g, const Buffer & in, uint32_t rows, uint32_t cols, Buffer & q, uint32_t max_rows) {
+        const size_t codes = xq_codes_bytes(max_rows, cols);
+        if (!q.buffer) q = dev_.device_buffer(codes + size_t(2) * max_rows * (cols / 32) * 4);
+        const uint32_t push[2] = {cols, rows};
+        g.dispatch(dev_.pipeline("q8act"), {Arg(q, 0, size_t(rows) * cols), in, Arg(q, codes, size_t(2) * rows * (cols / 32) * 4)},
+                   push, sizeof(push), (rows * (cols / 32) + 63) / 64);
+    }
+    void experts_batch_q(Graph & g, Layer & L, int i, const Buffer & q, uint32_t xrows, uint32_t max_rows, const Buffer & out, uint32_t B) {
+        const auto & pt = L.part[i];
+        const size_t codes = xq_codes_bytes(max_rows, pt.cols);
+        const uint32_t push[6] = {pt.cols, pt.rows, row_words(pt.type, pt.cols), 0u, pt.cols, xrows};
+        const size_t part_stride = size_t(kMaxGroups) * 36 * 4;
+        g.dispatch(dev_.pipeline("mvxgq_" + expert_suffix(pt.type)),
+                   {L.pool, Arg(q, 0, size_t(xrows) * pt.cols), out, tables_, Arg(L.grp_table, size_t(i) * part_stride, size_t(group_cap(B)) * 36 * 4),
+                    Arg(q, codes, size_t(2) * xrows * (pt.cols / 32) * 4)},
+                   push, sizeof(push), (pt.rows + 127u) / 128u, 1, group_cap(B));
+    }
     void q4op(Graph & g, const char * name, std::vector<Arg> args, uint32_t h, uint32_t c, uint32_t n, uint32_t groups, uint32_t gy = 1);
     void norm(Graph & g, const Buffer & in, const Buffer & out, const Buffer & w, uint32_t n, uint32_t segments, uint32_t in_stride,
               uint32_t out_stride, uint32_t mode, float eps, float scale, size_t in_off = 0, uint32_t gy = 1, uint32_t tok_in = 0, uint32_t tok_out = 0);

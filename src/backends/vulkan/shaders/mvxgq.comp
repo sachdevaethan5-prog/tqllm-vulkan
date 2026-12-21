@@ -1,0 +1,146 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+// Routed expert GEMM for prefill (mvxg.comp's BM_ROWS = 128 layout) on packed int8 dot products: the activations arrive
+// quantized by q8act.comp (int8 per 32 columns, a scale and a float sum per block), each weight sub-block of 32 columns
+// becomes int8 words and one scale (IQ4_XS: the non-linear values; Q4_K: the nibbles, with the minimum applied through the
+// block's activation sum), and every token of the group takes 8 dot4 a sub-block in place of 32 FMAs.
+// Workgroup = 256 lanes: 128 output rows x 2 lanes a row, each lane 4 sub-blocks (128 columns) of every 256-column block;
+// the group's (<= 16) tokens are staged per 256 columns into shared memory (4 KB of codes, 2 x 512 bytes of scales).
+// Group layout as mvxg.comp (36 uints per group g = gl_WorkGroupID.z): slot base, count, 16 x rows, 16 y rows.
+// FMT: 123 IQ4_XS, 12 Q4_K.
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer XQ { uvec4 xq4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer Groups { uint grp[]; };
+layout(std430, binding = 5) readonly buffer S { float sd[]; };
+// xrows: the rows q8act quantized (where the sums start in S)
+layout(push_constant) uniform Push { uint cols, rows, row_words, accumulate, x_stride, xrows; } p;
+
+shared uint s_xr[16];
+shared uint s_yo[16];
+shared uvec4 sxq[16][16];  // [token][4 words]: the token's 256 columns of int8 codes
+shared float sxd[16][8];   // [token][sub-block]: scale
+#if FMT == 12
+shared float sxs[16][8];   // [token][sub-block]: float sum
+#endif
+#if FMT == 123
+shared uint skq[16];       // IQ4_XS non-linear values as int8 bytes
+uint kvq(uint q, uint sh) {
+    return skq[(q >> sh) & 15u] | (skq[(q >> (sh + 8u)) & 15u] << 8) | (skq[(q >> (sh + 16u)) & 15u] << 16) |
+           (skq[(q >> (sh + 24u)) & 15u] << 24);
+}
+#endif
+
+int dot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
+
+void main() {
+    const uint goff = gl_WorkGroupID.z * 36u;
+    const uint cnt = grp[goff + 1u];
+    if (cnt == 0u) return;
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lx = tid & 1u, ly = tid >> 1;
+    if (tid < cnt) {
+        s_xr[tid] = grp[goff + 2u + tid];
+        s_yo[tid] = grp[goff + 18u + tid];
+    }
+#if FMT == 123
+    if (tid < 16u) skq[tid] = uint(int(iqt[IQT_KV4 + tid])) & 0xffu;
+#endif
+    barrier();
+
+    const uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 128u + ly;
+    const uint rsafe = min(row, p.rows - 1u);
+    const uint base = grp[goff] + rsafe * p.row_words;
+    const uint nb = p.cols / 32u, xw = p.cols / 16u;  // blocks a row; uvec4 words a row
+
+    float acc[16];
+    [[unroll]] for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+
+    const uint nblocks = p.cols / 256u;
+    for (uint b = 0u; b < nblocks; ++b) {
+        if (b > 0u) barrier();
+        {
+            // 16 tokens x 16 uvec4 of codes, then 16 x 8 scales (and sums): one load a lane each
+            const uint t = tid >> 4, w = tid & 15u;
+            if (t < cnt) sxq[t][w] = xq4[s_xr[t] * xw + b * 16u + w];
+            if (tid < cnt * 8u) {
+                const uint tt = tid >> 3, k = tid & 7u, at = s_xr[tt] * nb + b * 8u + k;
+                sxd[tt][k] = sd[at];
+#if FMT == 12
+                sxs[tt][k] = sd[p.xrows * nb + at];
+#endif
+            }
+        }
+        barrier();
+
+#if FMT == 123
+        // IQ4_XS sub-block ib: qs bytes 16 ib .. 16 ib + 15; low nibbles columns 32 ib + 0..15, high 32 ib + 16..31
+        const uint bb = base + b * 68u;
+        const float d = iq_half(iq_u16(bb, 0u));
+        const uint sh = iq_u16(bb, 2u), slw = iq_u32(bb, 4u);
+        [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+            const uint ib = 4u * lx + s;
+            const float dl = d * float(int(((slw >> (4u * ib)) & 15u) | (((sh >> (2u * ib)) & 3u) << 4)) - 32);
+            const uint q0 = iq_u32(bb, 8u + 16u * ib), q1 = iq_u32(bb, 12u + 16u * ib);
+            const uint q2 = iq_u32(bb, 16u + 16u * ib), q3 = iq_u32(bb, 20u + 16u * ib);
+            const uvec4 wl = uvec4(kvq(q0, 0u), kvq(q1, 0u), kvq(q2, 0u), kvq(q3, 0u));
+            const uvec4 wh = uvec4(kvq(q0, 4u), kvq(q1, 4u), kvq(q2, 4u), kvq(q3, 4u));
+            [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+                if (t < cnt) {
+                    const uvec4 xa = sxq[t][2u * ib], xb = sxq[t][2u * ib + 1u];
+                    const int is = dot4(wl.x, xa.x) + dot4(wl.y, xa.y) + dot4(wl.z, xa.z) + dot4(wl.w, xa.w) +
+                                   dot4(wh.x, xb.x) + dot4(wh.y, xb.y) + dot4(wh.z, xb.z) + dot4(wh.w, xb.w);
+                    acc[t] = fma(dl * sxd[t][ib], float(is), acc[t]);
+                }
+            }
+        }
+#elif FMT == 12
+        // Q4_K sub-block pair j: qs bytes 32 j .. 32 j + 31; low nibbles columns 64 j + 0..31 (sub-block 2 j), high
+        // 64 j + 32..63 (sub-block 2 j + 1)
+        const uint bb = base + b * 36u;
+        const vec2 dm = unpackHalf2x16(w32[bb]);
+        [[unroll]] for (uint pr = 0u; pr < 2u; ++pr) {
+            const uint j = 2u * lx + pr;
+            float s0, m0, s1, m1;
+            scale_min(bb, 2u * j, s0, m0);
+            scale_min(bb, 2u * j + 1u, s1, m1);
+            const float d0 = dm.x * s0, n0 = dm.y * m0, d1 = dm.x * s1, n1 = dm.y * m1;
+            uint lo[8], hi[8];
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                const uint u = w32[bb + 4u + 8u * j + k];
+                lo[k] = u & 0x0f0f0f0fu;
+                hi[k] = (u >> 4) & 0x0f0f0f0fu;
+            }
+            [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+                if (t < cnt) {
+                    const uvec4 a0 = sxq[t][4u * j], a1 = sxq[t][4u * j + 1u], c0 = sxq[t][4u * j + 2u], c1 = sxq[t][4u * j + 3u];
+                    const int i0 = dot4(lo[0], a0.x) + dot4(lo[1], a0.y) + dot4(lo[2], a0.z) + dot4(lo[3], a0.w) +
+                                   dot4(lo[4], a1.x) + dot4(lo[5], a1.y) + dot4(lo[6], a1.z) + dot4(lo[7], a1.w);
+                    const int i1 = dot4(hi[0], c0.x) + dot4(hi[1], c0.y) + dot4(hi[2], c0.z) + dot4(hi[3], c0.w) +
+                                   dot4(hi[4], c1.x) + dot4(hi[5], c1.y) + dot4(hi[6], c1.z) + dot4(hi[7], c1.w);
+                    acc[t] += d0 * sxd[t][2u * j] * float(i0) - n0 * sxs[t][2u * j] +
+                              d1 * sxd[t][2u * j + 1u] * float(i1) - n1 * sxs[t][2u * j + 1u];
+                }
+            }
+        }
+#else
+#error "mvxgq: FMT 123 (IQ4_XS) or 12 (Q4_K)"
+#endif
+    }
+
+    [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+        if (t < cnt) {
+            const float val = acc[t] + subgroupShuffleXor(acc[t], 1u);
+            if (lx == 0u && row < p.rows) {
+                const uint index = s_yo[t] * p.rows + row;
+                y[index] = p.accumulate != 0u ? y[index] + val : val;
+            }
+        }
+    }
+}
