@@ -112,7 +112,7 @@ int main(int argc, char ** argv) {
             auto engine = qwen4 ? tqllm::make_vulkan_qwen4_engine(path, path, context, 1, tqllm::EngineOptions{})
                                 : tqllm::make_vulkan_qwen35_engine(path, path, context, 1, tqllm::EngineOptions{});
             if (qwen4) {
-                for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
+                engine->spec_begin(input, 1, 0);  // the prompt through the batched prefill: a long context in seconds
                 std::vector<uint32_t> blk(8, input.back());
                 for (size_t i = 0; i < 8 && i < input.size(); ++i) blk[i] = input[i];
                 std::cout << tqllm::vulkan_qwen4_profile_b8(*engine, blk, uint32_t(input.size()));
@@ -126,7 +126,7 @@ int main(int argc, char ** argv) {
             tqllm::EngineOptions vopts;
             vopts.draft_model = draft_path;
             auto engine = tqllm::make_vulkan_qwen4_engine(path, path, context, 1, vopts);
-            for (uint32_t i = 0; i < input.size(); ++i) engine->step(input[i], i, true, nullptr);
+            engine->spec_begin(input, 1, 0);  // the prompt through the batched prefill: a long context in seconds
             std::vector<uint32_t> blk(8, input.back());
             for (size_t i = 0; i < 8 && i < input.size(); ++i) blk[i] = input[i];
             for (int rep = 0; rep < 3; ++rep) std::cout << tqllm::vulkan_qwen4_profile_v8(*engine, blk, uint32_t(input.size()));
