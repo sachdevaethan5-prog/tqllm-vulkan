@@ -9,10 +9,13 @@
 // lane's 8 rows x BN / 16 tokens take 8 dot4 each per step, then one scale FMA (and one minimum FMA). Tiles in shared
 // memory are double-buffered: the next block's raw weights and activations are loaded before this block's dot
 // products and stored into the other buffer after them (one barrier a step). Same tile and output layout as gemm.comp.
-// FMT: 12 Q4_K, 13 Q5_K, 16 Q8_0 split (vk_layout.hpp). KSPLIT: workgroup z takes one of gl_NumWorkGroups.z slices of
+// FMT: 12 Q4_K, 13 Q5_K, 15 Q6_K split, 16 Q8_0 split (vk_layout.hpp). Q6_K's scales cover 16 columns: the dot products
+// of the block's two halves are scaled apart (the second half's row scale in Am). KSPLIT: workgroup z takes one of gl_NumWorkGroups.z slices of
 // the blocks and writes its partial sums to slice z of Y (n x rows each; ksum.comp adds them), for matrices with too
 // few row x token tiles to fill the GPU.
 #define Q8S_D p.q6_d
+#define Q6S_SCALES p.q6_scales
+#define Q6S_D p.q6_d
 layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
 #include "common.glsl"
 layout(local_size_x = 256) in;
@@ -39,6 +42,8 @@ shared vec4 Bd[2][BN / 4u];      // token scale of the block
 #if FMT == 12 || FMT == 13
 shared vec4 Am[2][BM / 4u];      // row minimum of the block (w = d q - m)
 shared vec4 Bm[2][BN / 4u];      // token sum of the block
+#elif FMT == 15
+shared vec4 Am[2][BM / 4u];      // row scale of the block's second 16 columns
 #endif
 
 int dot4(uint a, uint b) { return dotPacked4x8EXT(int(a), int(b)); }
@@ -69,6 +74,12 @@ void load_raw(inout Raw r, uint base, uint c, uint lh, uint xrow, uint xh, uint 
     r.q = w128[(bb + 12u + 8u * j + 4u * lh) / 4u];
     r.e = w128[(bb + 4u + 4u * lh) / 4u];
 #endif
+#elif FMT == 15
+    const uint blk = base + (c >> 8), cb = (c & 255u) + 16u * lh, n = cb >> 7, lc = cb & 127u;
+    r.q = w128[(blk * 192u + n * 64u + (lc & 63u)) / 16u];
+    r.e = w128[(blk * 192u + 128u + n * 32u + (lc & 31u)) / 16u];
+    r.h = w128[(Q6S_SCALES + blk * 4u) / 4u];
+    r.d = w32[Q6S_D + blk / 2u] >> (16u * (blk & 1u));
 #elif FMT == 16
     const uint blk = base + (c >> 5);
     r.q = w128[(blk * 8u + 4u * lh) / 4u];
@@ -98,6 +109,18 @@ void fill(uint buf, Raw r, uint c, uint lr, uint lh, uint tt, uint xh, bool xlan
         Ad[buf][lr / 4u][lr % 4u] = dm.x * sc;
         Am[buf][lr / 4u][lr % 4u] = dm.y * mn;
     }
+#elif FMT == 15
+    // 6-bit q (low nibble from ql, two high bits from qh) to the int8 q - 32: flip bit 5, and set bits 6, 7 where it was 0
+    const uint cb = (c & 255u) + 16u * lh, lc = cb & 127u, ks = (cb >> 7) * 8u + lc / 16u;
+    const uint ls = 4u * (lc >> 6), hs = 2u * ((lc >> 5) & 3u);
+    uvec4 v;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint q = ((r.q[i] >> ls) & 0x0f0f0f0fu) | (((r.e[i] >> hs) & 0x03030303u) << 4);
+        v[i] = (q ^ 0x20202020u) | ((((~q) >> 5) & 0x01010101u) * 0xc0u);
+    }
+    const float sc = unpackHalf2x16(r.d).x * float(bitfieldExtract(int(r.h[ks >> 2]), int(8u * (ks & 3u)), 8));
+    if (lh == 0u) Ad[buf][lr / 4u][lr % 4u] = sc;
+    else Am[buf][lr / 4u][lr % 4u] = sc;
 #else
     const uvec4 v = r.q;
     if (lh == 0u) Ad[buf][lr / 4u][lr % 4u] = unpackHalf2x16(r.d).x;
@@ -114,11 +137,17 @@ void fill(uint buf, Raw r, uint c, uint lr, uint lh, uint tt, uint xh, bool xlan
     }
 }
 
+#if FMT == 15
+const uint NH = 2u;  // scale groups a block
+#else
+const uint NH = 1u;
+#endif
 void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
+    [[unroll]] for (uint hf = 0u; hf < NH; ++hf) {
     ivec4 s0[GN * 4u], s1[GN * 4u];
     [[unroll]] for (uint j = 0u; j < GN * 4u; ++j) { s0[j] = ivec4(0); s1[j] = ivec4(0); }
     // two words a pass: unrolling all 8 keeps every shared read in flight at once (> 256 VGPRs at BN 128: scratch spills)
-    [[dont_unroll]] for (uint k2 = 0u; k2 < 8u; k2 += 2u) [[unroll]] for (uint k = k2; k < k2 + 2u; ++k) {
+    [[dont_unroll]] for (uint k2 = hf * (8u / NH); k2 < (hf + 1u) * (8u / NH); k2 += 2u) [[unroll]] for (uint k = k2; k < k2 + 2u; ++k) {
         const uvec4 a0 = As[buf][k][tm], a1 = As[buf][k][16u + tm];
         [[unroll]] for (uint g = 0u; g < GN; ++g) {
             const uvec4 b = Bs[buf][k][16u * g + tn];
@@ -129,7 +158,11 @@ void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
             }
         }
     }
+#if FMT == 15
+    const vec4 d0 = hf == 0u ? Ad[buf][tm] : Am[buf][tm], d1 = hf == 0u ? Ad[buf][16u + tm] : Am[buf][16u + tm];
+#else
     const vec4 d0 = Ad[buf][tm], d1 = Ad[buf][16u + tm];
+#endif
 #if FMT == 12 || FMT == 13
     const vec4 m0 = Am[buf][tm], m1 = Am[buf][16u + tm];
 #endif
@@ -148,6 +181,7 @@ void compute(uint buf, uint tm, uint tn, inout vec4 acc[GN * 4u][2]) {
 #endif
         }
     }
+    }
 }
 
 void main() {
@@ -157,6 +191,8 @@ void main() {
     const uint lr = tid & 127u, lh = tid >> 7, lrow = min(r0 + lr, p.rows - 1u);
 #if FMT == 16
     const uint base = lrow * (p.cols / 32u);
+#elif FMT == 15
+    const uint base = lrow * (p.cols / 256u);
 #else
     const uint base = lrow * p.row_words;
 #endif
